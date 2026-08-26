@@ -1,0 +1,19 @@
+[package]
+name = "coheryn-cli"
+description = "Command-line administration tools for Coheryn databases"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "coheryn"
+path = "src/main.rs"
+doc = false
+
+[dependencies]
+coheryn = { path = "../../crates/coheryn" }
+
+[lints]
+workspace = true

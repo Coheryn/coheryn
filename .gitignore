@@ -1,0 +1,12 @@
+/target/
+*.coh
+*.coh-wal
+*.coh-lock
+*.tmp
+.DS_Store
+.idea/
+.vscode/
+coverage/
+fuzz/artifacts/
+IMPLEMENTATION_PLAN.md
+/local_resources

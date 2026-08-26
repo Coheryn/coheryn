@@ -1,0 +1,17 @@
+[package]
+name = "coheryn-sql"
+description = "Coheryn-owned SQL frontend, binding, and logical planning"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+coheryn-catalog = { path = "../coheryn-catalog" }
+
+[dev-dependencies]
+coheryn-page = { path = "../coheryn-page" }
+
+[lints]
+workspace = true

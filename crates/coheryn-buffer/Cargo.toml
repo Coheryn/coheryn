@@ -1,0 +1,18 @@
+[package]
+name = "coheryn-buffer"
+description = "Bounded, concurrent page buffer manager for Coheryn"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+coheryn-page = { path = "../coheryn-page" }
+coheryn-storage = { path = "../coheryn-storage" }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

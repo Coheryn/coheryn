@@ -1,0 +1,24 @@
+[package]
+name = "coheryn-btree"
+description = "Persistent MVCC-aware B+Tree+ indexes and logical row directory for Coheryn"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+coheryn-buffer = { path = "../coheryn-buffer" }
+coheryn-heap = { path = "../coheryn-heap" }
+coheryn-mvcc = { path = "../coheryn-mvcc" }
+coheryn-page = { path = "../coheryn-page" }
+coheryn-storage = { path = "../coheryn-storage" }
+coheryn-types = { path = "../coheryn-types" }
+coheryn-wal = { path = "../coheryn-wal" }
+
+[dev-dependencies]
+tempfile.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true

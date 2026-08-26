@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1341" height="194" viewBox="0 0 1341 194">
+  <title>Coheryn — crisp vector wordmark</title>
+  <g id="COHERYN" fill="none" stroke="#06184A" stroke-width="20" stroke-linejoin="round" stroke-linecap="butt">
+    <path d="M184 41H98C59 41 40 60 40 96.5S59 152 98 152H184"/>
+    <rect x="235" y="41" width="138" height="111" rx="45" ry="45"/>
+    <path d="M439 31V162 M561 31V162 M439 96.5H561"/>
+    <path d="M760 41H671C646 41 632 54 625 70"/>
+    <path d="M625 112C631 138 646 152 674 152H760"/>
+    <path d="M821 162V41H900C932 41 949 56 949 79S932 111 900 111H821 M899 111L960 162"/>
+    <path d="M990 41L1055 103L1120 41 M1055 103V162"/>
+    <path d="M1180 162V41L1301 162V41"/>
+  </g>
+  <path id="accent" d="M618 96.5H748" fill="none" stroke="#075BFF" stroke-width="20" stroke-linecap="butt"/>
+</svg>

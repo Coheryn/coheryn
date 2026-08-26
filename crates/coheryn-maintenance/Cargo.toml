@@ -1,0 +1,22 @@
+[package]
+name = "coheryn-maintenance"
+description = "Ordered checkpoint, recycling, and reclamation lifecycle for Coheryn"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+coheryn-buffer = { path = "../coheryn-buffer" }
+coheryn-catalog = { path = "../coheryn-catalog" }
+coheryn-mvcc = { path = "../coheryn-mvcc" }
+coheryn-page = { path = "../coheryn-page" }
+coheryn-storage = { path = "../coheryn-storage" }
+coheryn-wal = { path = "../coheryn-wal" }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,29 @@
+[package]
+name = "coheryn"
+description = "Embedded-first, AI-native database engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+crc32c.workspace = true
+coheryn-buffer = { path = "../coheryn-buffer" }
+coheryn-btree = { path = "../coheryn-btree" }
+coheryn-catalog = { path = "../coheryn-catalog" }
+coheryn-heap = { path = "../coheryn-heap" }
+coheryn-maintenance = { path = "../coheryn-maintenance" }
+coheryn-mvcc = { path = "../coheryn-mvcc" }
+coheryn-page = { path = "../coheryn-page" }
+coheryn-sql = { path = "../coheryn-sql" }
+coheryn-storage = { path = "../coheryn-storage" }
+coheryn-table = { path = "../coheryn-table" }
+coheryn-types = { path = "../coheryn-types" }
+coheryn-wal = { path = "../coheryn-wal" }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

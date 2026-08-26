@@ -1,0 +1,50 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/coheryn",
+    "crates/coheryn-buffer",
+    "crates/coheryn-btree",
+    "crates/coheryn-catalog",
+    "crates/coheryn-heap",
+    "crates/coheryn-maintenance",
+    "crates/coheryn-mvcc",
+    "crates/coheryn-page",
+    "crates/coheryn-sql",
+    "crates/coheryn-storage",
+    "crates/coheryn-table",
+    "crates/coheryn-types",
+    "crates/coheryn-wal",
+    "tools/coheryn-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.78"
+license = "Apache-2.0"
+repository = "https://github.com/coheryn/coheryn"
+authors = ["Coheryn Contributors"]
+
+[workspace.dependencies]
+crc32c = "=0.6.8"
+fs2 = "=0.4.3"
+tempfile = "=3.12.0"
+uuid = { version = "=1.10.0", features = ["v4"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"
+
+[profile.bench]
+debug = true

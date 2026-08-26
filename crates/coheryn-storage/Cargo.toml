@@ -1,0 +1,19 @@
+[package]
+name = "coheryn-storage"
+description = "Portable Coheryn database file and superblock management"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+coheryn-page = { path = "../coheryn-page" }
+fs2.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

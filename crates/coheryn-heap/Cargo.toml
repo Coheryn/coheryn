@@ -1,0 +1,20 @@
+[package]
+name = "coheryn-heap"
+description = "Slotted heap pages and persistent row encoding for Coheryn"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+coheryn-buffer = { path = "../coheryn-buffer" }
+coheryn-page = { path = "../coheryn-page" }
+coheryn-storage = { path = "../coheryn-storage" }
+coheryn-types = { path = "../coheryn-types" }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
