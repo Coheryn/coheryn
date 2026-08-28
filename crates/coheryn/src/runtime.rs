@@ -1,3 +1,7 @@
+use coheryn_ai::{
+    execute_inference, DataEgressPolicy, InferenceBudget, InferenceCancellationToken,
+    InferenceError, InferenceExecution, InferenceReport, ModelProvider, SecretResolver,
+};
 use coheryn_btree::{BPlusTree, BTreeError};
 use coheryn_buffer::{BufferError, BufferPool};
 use coheryn_candidate::{
@@ -6,10 +10,13 @@ use coheryn_candidate::{
     FULL_TEXT_RANK_SOURCE, MAX_CANDIDATES, VECTOR_DISTANCE_CHANNEL, VECTOR_RANK_SOURCE,
 };
 use coheryn_catalog::{
-    CatalogError, ColumnDescriptor, ColumnId, ColumnStatisticsDescriptor, FullTextIndexDescriptor,
-    FullTextIndexState, HnswIndexDescriptor, HnswIndexState, IndexDescriptor, LogicalType,
-    ObjectId, ObjectKind, OwnedObject, OwnershipCatalog, SystemCatalog, SystemCatalogSnapshot,
-    TableDescriptor, TableStatisticsDescriptor, VectorSegmentDescriptor,
+    AiCatalogObject, CatalogError, ColumnDescriptor, ColumnId, ColumnStatisticsDescriptor,
+    ContentHash, FullTextIndexDescriptor, FullTextIndexState, GeneratedValueDescriptor,
+    GeneratedValueSource, GeneratedValueState, GeneratedValueValidation, HnswIndexDescriptor,
+    HnswIndexState, IndexDescriptor, InferenceJobQueueDescriptor, LogicalType, ModelDescriptor,
+    ModelKind, ModelProviderDescriptor, ModelProviderKind, ObjectId, ObjectKind, OwnedObject,
+    OwnershipCatalog, PromptDescriptor, SystemCatalog, SystemCatalogSnapshot, TableDescriptor,
+    TableStatisticsDescriptor, VectorSegmentDescriptor,
 };
 use coheryn_fulltext::{
     open_full_text_segment, publish_full_text_segment, Bm25Parameters, FieldId,
@@ -62,6 +69,10 @@ use crate::admin::{
     HnswFallbackReason, HybridSearchOptions, ReindexReport, RuntimeVacuumReport, TableVacuumReport,
     VacuumOptions, VectorCompactionReport,
 };
+use crate::ai_jobs::{
+    decode_job, encode_job, InferenceJob, InferenceJobError, InferenceJobFailure,
+    InferenceJobLease, InferenceJobState, JOB_SCHEMA_VERSION,
+};
 use crate::backup::{
     create_bundle, ensure_bundle_destination, restore_bundle, BackupError, BackupReport,
     RestoreReport,
@@ -78,6 +89,14 @@ pub type RuntimeTable = Arc<TransactionalHeap<EmbeddedStore>>;
 pub type RuntimeIndex = Arc<BPlusTree<EmbeddedStore>>;
 
 type RuntimeStatistics = HashMap<(ObjectId, u32), TableStatistics>;
+type RuntimeModelProviders = HashMap<ObjectId, Arc<dyn ModelProvider>>;
+
+#[derive(Clone)]
+struct RuntimeJobQueue {
+    descriptor: InferenceJobQueueDescriptor,
+    heap: RuntimeTable,
+    idempotency_index: RuntimeIndex,
+}
 
 /// Result family selected by a physical query plan.
 pub enum PhysicalQueryResult<'a> {
@@ -98,6 +117,147 @@ pub struct ColumnDefinition {
     pub nullable: bool,
 }
 
+/// Non-secret provider metadata accepted by the M5A catalog lifecycle.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ModelProviderRegistration {
+    /// Provider name under deterministic unquoted lookup semantics.
+    pub name: String,
+    /// Runtime adapter family.
+    pub kind: ModelProviderKind,
+    /// Optional local location or remote base endpoint without credentials.
+    pub endpoint: Option<String>,
+    /// Opaque external secret reference; raw credentials are forbidden.
+    pub secret_reference: Option<String>,
+}
+
+/// Immutable model-version metadata accepted by the M5A catalog lifecycle.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ModelRegistration {
+    /// Logical model family name.
+    pub name: String,
+    /// Semantic model role.
+    pub kind: ModelKind,
+    /// Immutable authored version label.
+    pub version: String,
+    /// SHA-256 identity of the exact artifact or remote contract.
+    pub artifact_hash: ContentHash,
+    /// Registered provider name.
+    pub provider_name: String,
+    /// External location, embedded key, or remote model identifier.
+    pub location: String,
+    /// Canonical provider-neutral input schema.
+    pub input_schema: String,
+    /// Canonical provider-neutral output schema.
+    pub output_schema: String,
+    /// Required dense output dimensions for embedding models.
+    pub embedding_dimensions: Option<u32>,
+    /// Semantic space produced by embedding models.
+    pub vector_space_id: Option<coheryn_vector::VectorSpaceId>,
+    /// Optional SPDX-style model license identifier.
+    pub license_identifier: Option<String>,
+}
+
+/// Immutable prompt-version metadata accepted by the M5A catalog lifecycle.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PromptRegistration {
+    /// Logical prompt family name.
+    pub name: String,
+    /// Immutable authored version label.
+    pub version: String,
+    /// Exact UTF-8 prompt template.
+    pub content: String,
+    /// Unique template input names in deterministic order.
+    pub input_variables: Vec<String>,
+    /// Canonical expected output schema.
+    pub expected_output_schema: String,
+}
+
+/// Exact source dependency accepted when registering generated-value state.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GeneratedValueSourceRegistration {
+    /// Source table name.
+    pub table_name: String,
+    /// Stable nonzero logical row identity.
+    pub row_id: u64,
+    /// Source column name.
+    pub column_name: String,
+    /// Nonzero application/source version observed by inference.
+    pub source_version: u64,
+    /// SHA-256 of canonical source bytes at that version.
+    pub source_hash: ContentHash,
+}
+
+/// Exact optional prompt version used by one generated value.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GeneratedPromptReference {
+    /// Prompt family name.
+    pub name: String,
+    /// Exact immutable version label.
+    pub version: String,
+}
+
+/// Initial durable dependency metadata for one pending generated value.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GeneratedValueRegistration {
+    /// Table containing the application-owned materialized output.
+    pub output_table_name: String,
+    /// Stable nonzero logical output row identity.
+    pub output_row_id: u64,
+    /// Output column name.
+    pub output_column_name: String,
+    /// Nonempty exact source dependency set.
+    pub sources: Vec<GeneratedValueSourceRegistration>,
+    /// Model family name.
+    pub model_name: String,
+    /// Exact immutable model version.
+    pub model_version: String,
+    /// Optional exact prompt version.
+    pub prompt: Option<GeneratedPromptReference>,
+    /// SHA-256 of canonical inference parameters.
+    pub parameters_hash: ContentHash,
+}
+
+/// Completed generated-output identity and validation evidence.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GeneratedValueMaterialization {
+    /// SHA-256 of canonical materialized output bytes.
+    pub value_hash: ContentHash,
+    /// Nonzero UTC Unix timestamp in microseconds.
+    pub generated_at_unix_micros: u64,
+    /// Successful or failed output validation outcome.
+    pub validation: GeneratedValueValidation,
+}
+
+/// Durable inference obligation accepted inside an existing transaction.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct InferenceJobRegistration {
+    /// Generated-value identity this work must produce.
+    pub generated_value_id: ObjectId,
+    /// Caller-derived SHA-256 idempotency key.
+    pub idempotency_key: ContentHash,
+    /// Maximum lease attempts from 1 through 100.
+    pub max_attempts: u32,
+    /// Nonzero creation time in UTC Unix microseconds.
+    pub created_at_unix_micros: u64,
+    /// Earliest eligible execution time, not earlier than creation.
+    pub next_attempt_unix_micros: u64,
+}
+
+/// One exact, governed model invocation selected from the durable catalog.
+#[derive(Clone, Copy, Debug)]
+pub struct GovernedInferenceRequest<'a> {
+    /// Model family name under deterministic unquoted lookup semantics.
+    pub model_name: &'a str,
+    /// Exact, case-sensitive immutable version label.
+    pub model_version: &'a str,
+    /// Canonically encoded provider-neutral input.
+    pub input: &'a [u8],
+    /// Explicit invocation resource limits.
+    pub budget: InferenceBudget,
+    /// Authorization for local-only or remote execution.
+    pub egress_policy: DataEgressPolicy,
+}
+
 /// Cohesive transactional storage runtime for embedded applications.
 pub struct TransactionalRuntime {
     database_path: PathBuf,
@@ -109,6 +269,8 @@ pub struct TransactionalRuntime {
     tables: Mutex<HashMap<ObjectId, RuntimeTable>>,
     indexes: Mutex<HashMap<ObjectId, RuntimeIndex>>,
     statistics: Mutex<RuntimeStatistics>,
+    model_providers: Mutex<RuntimeModelProviders>,
+    job_queue: Mutex<Option<RuntimeJobQueue>>,
     catalog_serial: Mutex<()>,
     checkpoint_lsn: AtomicU64,
     legacy_catalog: bool,
@@ -297,6 +459,1090 @@ impl TransactionalRuntime {
             .lock_catalog()?
             .as_ref()
             .map_or_else(Vec::new, |snapshot| snapshot.tables.clone()))
+    }
+
+    /// Durably registers one provider identity without storing credentials.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] for invalid metadata, duplicate names, active
+    /// transactions, identity exhaustion, or catalog publication failure.
+    pub fn register_model_provider(
+        &self,
+        registration: ModelProviderRegistration,
+    ) -> Result<ModelProviderDescriptor, RuntimeError> {
+        self.publish_ai_mutation(move |snapshot| {
+            let object_id = allocate_catalog_object_id(snapshot)?;
+            let descriptor = ModelProviderDescriptor {
+                object_id,
+                name: registration.name,
+                kind: registration.kind,
+                endpoint: registration.endpoint,
+                secret_reference: registration.secret_reference,
+            };
+            snapshot
+                .ai_objects
+                .push(AiCatalogObject::Provider(descriptor.clone()));
+            Ok(descriptor)
+        })
+    }
+
+    /// Durably registers one immutable model version against a provider identity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] for a missing provider, invalid or duplicate
+    /// metadata, active transactions, or catalog publication failure.
+    pub fn register_model(
+        &self,
+        registration: ModelRegistration,
+    ) -> Result<ModelDescriptor, RuntimeError> {
+        self.publish_ai_mutation(move |snapshot| {
+            let provider_id = snapshot
+                .ai_objects
+                .iter()
+                .find_map(|object| match object {
+                    AiCatalogObject::Provider(provider)
+                        if provider
+                            .name
+                            .eq_ignore_ascii_case(&registration.provider_name) =>
+                    {
+                        Some(provider.object_id)
+                    }
+                    _ => None,
+                })
+                .ok_or_else(|| {
+                    RuntimeError::AiObjectNotFound(registration.provider_name.clone())
+                })?;
+            let object_id = allocate_catalog_object_id(snapshot)?;
+            let descriptor = ModelDescriptor {
+                object_id,
+                name: registration.name,
+                kind: registration.kind,
+                version: registration.version,
+                artifact_hash: registration.artifact_hash,
+                provider_id,
+                location: registration.location,
+                input_schema: registration.input_schema,
+                output_schema: registration.output_schema,
+                embedding_dimensions: registration.embedding_dimensions,
+                vector_space_id: registration.vector_space_id,
+                license_identifier: registration.license_identifier,
+            };
+            snapshot
+                .ai_objects
+                .push(AiCatalogObject::Model(descriptor.clone()));
+            Ok(descriptor)
+        })
+    }
+
+    /// Durably registers one immutable prompt version and computes its SHA-256 identity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] for invalid or duplicate metadata, active
+    /// transactions, identity exhaustion, or catalog publication failure.
+    pub fn register_prompt(
+        &self,
+        registration: PromptRegistration,
+    ) -> Result<PromptDescriptor, RuntimeError> {
+        self.publish_ai_mutation(move |snapshot| {
+            let object_id = allocate_catalog_object_id(snapshot)?;
+            let content_hash = ContentHash::sha256(registration.content.as_bytes());
+            let descriptor = PromptDescriptor {
+                object_id,
+                name: registration.name,
+                version: registration.version,
+                content: registration.content,
+                content_hash,
+                input_variables: registration.input_variables,
+                expected_output_schema: registration.expected_output_schema,
+            };
+            snapshot
+                .ai_objects
+                .push(AiCatalogObject::Prompt(descriptor.clone()));
+            Ok(descriptor)
+        })
+    }
+
+    /// Returns providers in stable catalog identity order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] if catalog synchronization is poisoned.
+    pub fn list_model_providers(&self) -> Result<Vec<ModelProviderDescriptor>, RuntimeError> {
+        Ok(self
+            .lock_catalog()?
+            .as_ref()
+            .map_or_else(Vec::new, |catalog| {
+                catalog
+                    .ai_objects
+                    .iter()
+                    .filter_map(|object| match object {
+                        AiCatalogObject::Provider(provider) => Some(provider.clone()),
+                        _ => None,
+                    })
+                    .collect()
+            }))
+    }
+
+    /// Returns immutable model versions in stable catalog identity order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] if catalog synchronization is poisoned.
+    pub fn list_models(&self) -> Result<Vec<ModelDescriptor>, RuntimeError> {
+        Ok(self
+            .lock_catalog()?
+            .as_ref()
+            .map_or_else(Vec::new, |catalog| {
+                catalog
+                    .ai_objects
+                    .iter()
+                    .filter_map(|object| match object {
+                        AiCatalogObject::Model(model) => Some(model.clone()),
+                        _ => None,
+                    })
+                    .collect()
+            }))
+    }
+
+    /// Returns immutable prompt versions in stable catalog identity order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] if catalog synchronization is poisoned.
+    pub fn list_prompts(&self) -> Result<Vec<PromptDescriptor>, RuntimeError> {
+        Ok(self
+            .lock_catalog()?
+            .as_ref()
+            .map_or_else(Vec::new, |catalog| {
+                catalog
+                    .ai_objects
+                    .iter()
+                    .filter_map(|object| match object {
+                        AiCatalogObject::Prompt(prompt) => Some(prompt.clone()),
+                        _ => None,
+                    })
+                    .collect()
+            }))
+    }
+
+    /// Durably registers one pending generated-value dependency identity.
+    ///
+    /// This metadata binds an application-owned output location to exact
+    /// source, model, optional prompt, and parameter identities. It does not
+    /// copy application payload bytes into the catalog.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] for missing names, duplicate active outputs,
+    /// invalid dependencies, active transactions, or publication failure.
+    pub fn register_generated_value(
+        &self,
+        registration: GeneratedValueRegistration,
+    ) -> Result<GeneratedValueDescriptor, RuntimeError> {
+        self.publish_ai_mutation(move |snapshot| {
+            let (output_table_id, output_column_id) = resolve_named_column(
+                snapshot,
+                &registration.output_table_name,
+                &registration.output_column_name,
+            )?;
+            let mut sources = registration
+                .sources
+                .into_iter()
+                .map(|source| {
+                    let (table_id, column_id) =
+                        resolve_named_column(snapshot, &source.table_name, &source.column_name)?;
+                    Ok(GeneratedValueSource {
+                        table_id,
+                        row_id: source.row_id,
+                        column_id,
+                        source_version: source.source_version,
+                        source_hash: source.source_hash,
+                    })
+                })
+                .collect::<Result<Vec<_>, RuntimeError>>()?;
+            sources
+                .sort_unstable_by_key(|source| (source.table_id, source.row_id, source.column_id));
+            let model_id = resolve_model_id(
+                snapshot,
+                &registration.model_name,
+                &registration.model_version,
+            )?;
+            let prompt_id = registration
+                .prompt
+                .as_ref()
+                .map(|prompt| resolve_prompt_id(snapshot, &prompt.name, &prompt.version))
+                .transpose()?;
+            let descriptor = GeneratedValueDescriptor {
+                object_id: allocate_catalog_object_id(snapshot)?,
+                output_table_id,
+                output_row_id: registration.output_row_id,
+                output_column_id,
+                sources,
+                model_id,
+                prompt_id,
+                parameters_hash: registration.parameters_hash,
+                state: GeneratedValueState::Pending,
+                validation: GeneratedValueValidation::Pending,
+                value_hash: None,
+                generated_at_unix_micros: None,
+            };
+            snapshot
+                .ai_objects
+                .push(AiCatalogObject::GeneratedValue(descriptor.clone()));
+            Ok(descriptor)
+        })
+    }
+
+    /// Returns all generated-value descriptors in stable object-ID order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] if catalog synchronization is poisoned.
+    pub fn list_generated_values(&self) -> Result<Vec<GeneratedValueDescriptor>, RuntimeError> {
+        Ok(self
+            .lock_catalog()?
+            .as_ref()
+            .map_or_else(Vec::new, |catalog| {
+                catalog
+                    .ai_objects
+                    .iter()
+                    .filter_map(|object| match object {
+                        AiCatalogObject::GeneratedValue(value) => Some(value.clone()),
+                        _ => None,
+                    })
+                    .collect()
+            }))
+    }
+
+    /// Moves a pending or retryable generated value to `RUNNING`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] when the identity is absent, its transition is
+    /// illegal, active transactions exist, or publication fails.
+    pub fn begin_generated_value(
+        &self,
+        object_id: ObjectId,
+    ) -> Result<GeneratedValueDescriptor, RuntimeError> {
+        self.mutate_generated_value(object_id, |value| {
+            if !matches!(
+                value.state,
+                GeneratedValueState::Pending | GeneratedValueState::FailedRetryable
+            ) {
+                return Err(invalid_generated_transition(
+                    value,
+                    GeneratedValueState::Running,
+                ));
+            }
+            value.state = GeneratedValueState::Running;
+            value.validation = GeneratedValueValidation::Pending;
+            value.value_hash = None;
+            value.generated_at_unix_micros = None;
+            Ok(())
+        })
+    }
+
+    /// Completes a running value as `CURRENT` or `QUARANTINED`.
+    ///
+    /// `Valid` and `NotRequired` validation publish `CURRENT`; `Invalid`
+    /// publishes `QUARANTINED`. `Pending` is never a completed outcome.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] for invalid evidence or transition, missing
+    /// identity, active transactions, or publication failure.
+    pub fn complete_generated_value(
+        &self,
+        object_id: ObjectId,
+        materialization: GeneratedValueMaterialization,
+    ) -> Result<GeneratedValueDescriptor, RuntimeError> {
+        self.mutate_generated_value(object_id, |value| {
+            let next = match materialization.validation {
+                GeneratedValueValidation::Valid | GeneratedValueValidation::NotRequired => {
+                    GeneratedValueState::Current
+                }
+                GeneratedValueValidation::Invalid => GeneratedValueState::Quarantined,
+                GeneratedValueValidation::Pending => {
+                    return Err(RuntimeError::InvalidGeneratedValueMaterialization)
+                }
+            };
+            if value.state != GeneratedValueState::Running {
+                return Err(invalid_generated_transition(value, next));
+            }
+            if materialization.generated_at_unix_micros == 0 {
+                return Err(RuntimeError::InvalidGeneratedValueMaterialization);
+            }
+            value.state = next;
+            value.validation = materialization.validation;
+            value.value_hash = Some(materialization.value_hash);
+            value.generated_at_unix_micros = Some(materialization.generated_at_unix_micros);
+            Ok(())
+        })
+    }
+
+    /// Records a retryable or permanent failure for a running generated value.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] for an absent identity, illegal transition,
+    /// active transactions, or publication failure.
+    pub fn fail_generated_value(
+        &self,
+        object_id: ObjectId,
+        retryable: bool,
+    ) -> Result<GeneratedValueDescriptor, RuntimeError> {
+        self.mutate_generated_value(object_id, |value| {
+            let next = if retryable {
+                GeneratedValueState::FailedRetryable
+            } else {
+                GeneratedValueState::Failed
+            };
+            if value.state != GeneratedValueState::Running {
+                return Err(invalid_generated_transition(value, next));
+            }
+            value.state = next;
+            value.validation = GeneratedValueValidation::Pending;
+            value.value_hash = None;
+            value.generated_at_unix_micros = None;
+            Ok(())
+        })
+    }
+
+    /// Permanently supersedes one generated-value identity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] for an absent/already superseded identity,
+    /// active transactions, or publication failure.
+    pub fn supersede_generated_value(
+        &self,
+        object_id: ObjectId,
+    ) -> Result<GeneratedValueDescriptor, RuntimeError> {
+        self.mutate_generated_value(object_id, |value| {
+            if value.state == GeneratedValueState::Superseded {
+                return Err(invalid_generated_transition(
+                    value,
+                    GeneratedValueState::Superseded,
+                ));
+            }
+            value.state = GeneratedValueState::Superseded;
+            Ok(())
+        })
+    }
+
+    /// Invalidates generated values that depend on one source location.
+    ///
+    /// Materialized values become `STALE_SOURCE`; nonmaterialized active work
+    /// becomes `SUPERSEDED`. Already superseded records remain unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] for missing names, active transactions, or publication failure.
+    pub fn invalidate_generated_values_for_source(
+        &self,
+        table_name: &str,
+        row_id: u64,
+        column_name: &str,
+    ) -> Result<usize, RuntimeError> {
+        let table_name = table_name.to_owned();
+        let column_name = column_name.to_owned();
+        self.publish_ai_mutation(move |snapshot| {
+            let (table_id, column_id) = resolve_named_column(snapshot, &table_name, &column_name)?;
+            Ok(invalidate_generated_values(
+                snapshot,
+                |value| {
+                    value.sources.iter().any(|source| {
+                        source.table_id == table_id
+                            && source.row_id == row_id
+                            && source.column_id == column_id
+                    })
+                },
+                GeneratedValueState::StaleSource,
+            ))
+        })
+    }
+
+    /// Invalidates generated values selected through one exact model version.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] for a missing model, active transactions, or publication failure.
+    pub fn invalidate_generated_values_for_model(
+        &self,
+        name: &str,
+        version: &str,
+    ) -> Result<usize, RuntimeError> {
+        let name = name.to_owned();
+        let version = version.to_owned();
+        self.publish_ai_mutation(move |snapshot| {
+            let model_id = resolve_model_id(snapshot, &name, &version)?;
+            Ok(invalidate_generated_values(
+                snapshot,
+                |value| value.model_id == model_id,
+                GeneratedValueState::StaleModel,
+            ))
+        })
+    }
+
+    /// Invalidates generated values selected through one exact prompt version.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] for a missing prompt, active transactions, or publication failure.
+    pub fn invalidate_generated_values_for_prompt(
+        &self,
+        name: &str,
+        version: &str,
+    ) -> Result<usize, RuntimeError> {
+        let name = name.to_owned();
+        let version = version.to_owned();
+        self.publish_ai_mutation(move |snapshot| {
+            let prompt_id = resolve_prompt_id(snapshot, &name, &version)?;
+            Ok(invalidate_generated_values(
+                snapshot,
+                |value| value.prompt_id == Some(prompt_id),
+                GeneratedValueState::StalePrompt,
+            ))
+        })
+    }
+
+    /// Creates the singleton transactional inference queue and idempotency index.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] for an existing queue, active transactions,
+    /// storage/catalog failure, or poisoned synchronization.
+    pub fn initialize_inference_job_queue(
+        &self,
+    ) -> Result<InferenceJobQueueDescriptor, RuntimeError> {
+        let _serial = self.lock_catalog_serial()?;
+        let probe = self.transactions.begin_clean_maintenance()?;
+        drop(probe);
+        if self.legacy_catalog {
+            return Err(RuntimeError::LegacyCatalogRequiresMigration);
+        }
+        if self.lock_job_queue()?.is_some() {
+            return Err(RuntimeError::InferenceJobQueueAlreadyInitialized);
+        }
+        let heap = Arc::new(TransactionalHeap::create(
+            Arc::clone(&self.pool),
+            Arc::clone(&self.transactions),
+        )?);
+        let idempotency_index = Arc::new(BPlusTree::create(
+            Arc::clone(&self.pool),
+            Arc::clone(&self.transactions),
+        )?);
+        heap.flush()?;
+        idempotency_index.flush()?;
+        let _clean = self.transactions.begin_clean_maintenance()?;
+        let mut catalog = self.lock_catalog()?;
+        let mut next = catalog.clone().unwrap_or_else(empty_catalog);
+        let object_id = allocate_catalog_object_id(&mut next)?;
+        let storage_id = allocate_catalog_object_id(&mut next)?;
+        let descriptor = InferenceJobQueueDescriptor {
+            object_id,
+            storage_id,
+            heap_root: heap.directory_root(),
+            idempotency_index_root: idempotency_index.root_page(),
+        };
+        let mut pages = heap.reachable_pages()?;
+        pages.extend(idempotency_index.reachable_pages()?);
+        pages.sort_unstable();
+        pages.dedup();
+        next.objects.push(OwnedObject {
+            object_id: storage_id,
+            kind: ObjectKind::AiJobQueue,
+            root: descriptor.heap_root,
+            pages,
+        });
+        next.ai_objects.push(AiCatalogObject::JobQueue(descriptor));
+        next.objects.sort_by_key(|object| object.object_id);
+        next.ai_objects.sort_by_key(AiCatalogObject::object_id);
+        next.generation = next
+            .generation
+            .checked_add(1)
+            .ok_or(RuntimeError::IdentityExhausted)?;
+        next.validate()?;
+        SystemCatalog::publish(Arc::clone(&self.pool), next.clone())?;
+        *catalog = Some(next);
+        *self.lock_job_queue()? = Some(RuntimeJobQueue {
+            descriptor,
+            heap,
+            idempotency_index,
+        });
+        Ok(descriptor)
+    }
+
+    /// Enqueues an idempotent obligation inside the caller's active transaction.
+    ///
+    /// Source/application mutations performed through the same transaction and
+    /// this job become visible or disappear together at commit/abort.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] for invalid timing/attempts, missing generated
+    /// identity or queue, duplicate idempotency key, or transactional failure.
+    pub fn enqueue_inference_job(
+        &self,
+        transaction: Transaction,
+        registration: InferenceJobRegistration,
+    ) -> Result<InferenceJob, RuntimeError> {
+        if registration.max_attempts == 0
+            || registration.max_attempts > 100
+            || registration.created_at_unix_micros == 0
+            || registration.next_attempt_unix_micros < registration.created_at_unix_micros
+        {
+            return Err(RuntimeError::InvalidInferenceJobTiming);
+        }
+        let dependency_hash = {
+            let catalog = self.lock_catalog()?;
+            let generated =
+                find_generated_value(catalog.as_ref(), registration.generated_value_id)?;
+            if generated.state != GeneratedValueState::Pending {
+                return Err(invalid_generated_transition(
+                    generated,
+                    GeneratedValueState::Pending,
+                ));
+            }
+            generated_dependency_hash(generated)
+        };
+        let queue = self.open_job_queue()?;
+        if !queue
+            .idempotency_index
+            .get(transaction.snapshot, &registration.idempotency_key.bytes())?
+            .is_empty()
+        {
+            return Err(RuntimeError::InferenceJobAlreadyExists);
+        }
+        let mut job = InferenceJob {
+            job_id: RowId::new(1).ok_or(RuntimeError::IdentityExhausted)?,
+            generated_value_id: registration.generated_value_id,
+            idempotency_key: registration.idempotency_key,
+            dependency_hash,
+            state: InferenceJobState::Pending,
+            lease_owner: None,
+            lease_epoch: 0,
+            lease_expires_unix_micros: 0,
+            attempts: 0,
+            max_attempts: registration.max_attempts,
+            next_attempt_unix_micros: registration.next_attempt_unix_micros,
+            last_failure: None,
+            created_at_unix_micros: registration.created_at_unix_micros,
+            updated_at_unix_micros: registration.created_at_unix_micros,
+        };
+        let values = encode_job(&job)?;
+        let job_id = queue.heap.insert(
+            transaction,
+            RowMetadata {
+                schema_version: JOB_SCHEMA_VERSION,
+                ..RowMetadata::default()
+            },
+            &values,
+        )?;
+        queue.idempotency_index.insert(
+            transaction,
+            &registration.idempotency_key.bytes(),
+            &job_id.get().to_le_bytes(),
+        )?;
+        job.job_id = job_id;
+        Ok(job)
+    }
+
+    /// Lists jobs visible at one explicit MVCC snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] for an absent queue or corrupt job row.
+    pub fn list_inference_jobs(
+        &self,
+        snapshot: Snapshot,
+    ) -> Result<Vec<InferenceJob>, RuntimeError> {
+        self.open_job_queue()?
+            .heap
+            .scan(snapshot)?
+            .into_iter()
+            .map(|(row_id, record)| decode_job(row_id, &record).map_err(RuntimeError::from))
+            .collect()
+    }
+
+    /// Claims the first eligible job with a fenced, expiring lease.
+    ///
+    /// Expired running jobs are reclaimed after restart. Exhausted expired jobs
+    /// become permanently failed instead of remaining stuck.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] for invalid time/worker data or transactional failure.
+    pub fn claim_inference_job(
+        &self,
+        worker_id: &str,
+        now_unix_micros: u64,
+        lease_duration_micros: u64,
+    ) -> Result<Option<InferenceJobLease>, RuntimeError> {
+        if !valid_job_worker(worker_id) || now_unix_micros == 0 || lease_duration_micros == 0 {
+            return Err(RuntimeError::InvalidInferenceJobTiming);
+        }
+        let lease_expires = now_unix_micros
+            .checked_add(lease_duration_micros)
+            .ok_or(RuntimeError::InvalidInferenceJobTiming)?;
+        let queue = self.open_job_queue()?;
+        let transaction = self.transactions.begin(IsolationLevel::Snapshot)?;
+        let result = (|| {
+            let mut selected = None;
+            for (job_id, record) in queue.heap.scan(transaction.snapshot)? {
+                let mut job = decode_job(job_id, &record)?;
+                let eligible = matches!(
+                    job.state,
+                    InferenceJobState::Pending | InferenceJobState::FailedRetryable
+                ) && job.next_attempt_unix_micros <= now_unix_micros
+                    || job.state == InferenceJobState::Running
+                        && job.lease_expires_unix_micros <= now_unix_micros;
+                if !eligible {
+                    continue;
+                }
+                if job.attempts >= job.max_attempts {
+                    job.state = InferenceJobState::FailedPermanent;
+                    job.lease_owner = None;
+                    job.lease_expires_unix_micros = 0;
+                    job.next_attempt_unix_micros = 0;
+                    job.last_failure = Some(InferenceJobFailure::Internal);
+                    job.updated_at_unix_micros = now_unix_micros;
+                    update_job(&queue, transaction, &job)?;
+                    continue;
+                }
+                job.state = InferenceJobState::Running;
+                job.lease_owner = Some(worker_id.to_owned());
+                job.lease_epoch = job
+                    .lease_epoch
+                    .checked_add(1)
+                    .ok_or(RuntimeError::IdentityExhausted)?;
+                job.lease_expires_unix_micros = lease_expires;
+                job.attempts += 1;
+                job.next_attempt_unix_micros = 0;
+                job.last_failure = None;
+                job.updated_at_unix_micros = now_unix_micros;
+                update_job(&queue, transaction, &job)?;
+                selected = Some(InferenceJobLease {
+                    worker_id: worker_id.to_owned(),
+                    lease_epoch: job.lease_epoch,
+                    job,
+                });
+                break;
+            }
+            Ok::<_, RuntimeError>(selected)
+        })();
+        finish_internal_transaction(&self.transactions, transaction, result)
+    }
+
+    /// Renews one unexpired fenced lease.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] when the lease is stale/expired or persistence fails.
+    pub fn renew_inference_job_lease(
+        &self,
+        lease: &InferenceJobLease,
+        now_unix_micros: u64,
+        lease_duration_micros: u64,
+    ) -> Result<InferenceJobLease, RuntimeError> {
+        let expires = now_unix_micros
+            .checked_add(lease_duration_micros)
+            .filter(|_| now_unix_micros != 0 && lease_duration_micros != 0)
+            .ok_or(RuntimeError::InvalidInferenceJobTiming)?;
+        let job = self.mutate_leased_job(lease, now_unix_micros, |job| {
+            job.lease_expires_unix_micros = expires;
+            Ok(())
+        })?;
+        Ok(InferenceJobLease {
+            worker_id: lease.worker_id.clone(),
+            lease_epoch: lease.lease_epoch,
+            job,
+        })
+    }
+
+    /// Completes a leased job after exact dependency/source validation.
+    ///
+    /// A mismatch durably marks the job `SUPERSEDED`; no stale result is accepted.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] for a stale lease, absent identity, or persistence failure.
+    pub fn complete_inference_job(
+        &self,
+        lease: &InferenceJobLease,
+        observed_dependency_hash: ContentHash,
+        now_unix_micros: u64,
+    ) -> Result<InferenceJob, RuntimeError> {
+        let catalog_hash = {
+            let catalog = self.lock_catalog()?;
+            find_generated_value(catalog.as_ref(), lease.job.generated_value_id)
+                .ok()
+                .filter(|value| value.state == GeneratedValueState::Pending)
+                .map(generated_dependency_hash)
+        };
+        self.mutate_leased_job(lease, now_unix_micros, |job| {
+            job.state = if catalog_hash == Some(job.dependency_hash)
+                && observed_dependency_hash == job.dependency_hash
+            {
+                InferenceJobState::Succeeded
+            } else {
+                InferenceJobState::Superseded
+            };
+            clear_job_lease(job);
+            Ok(())
+        })
+    }
+
+    /// Records retryable/backoff or permanent failure for a leased job.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] for a stale lease, invalid retry timing, or persistence failure.
+    pub fn fail_inference_job(
+        &self,
+        lease: &InferenceJobLease,
+        failure: InferenceJobFailure,
+        retry_delay_micros: Option<u64>,
+        now_unix_micros: u64,
+    ) -> Result<InferenceJob, RuntimeError> {
+        self.mutate_leased_job(lease, now_unix_micros, |job| {
+            clear_job_lease(job);
+            job.last_failure = Some(failure);
+            if let Some(delay) =
+                retry_delay_micros.filter(|delay| *delay != 0 && job.attempts < job.max_attempts)
+            {
+                job.state = InferenceJobState::FailedRetryable;
+                job.next_attempt_unix_micros = now_unix_micros
+                    .checked_add(delay)
+                    .ok_or(RuntimeError::InvalidInferenceJobTiming)?;
+            } else {
+                job.state = InferenceJobState::FailedPermanent;
+                job.next_attempt_unix_micros = 0;
+            }
+            Ok(())
+        })
+    }
+
+    /// Administratively cancels one nonterminal obligation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] for an absent/terminal job or persistence failure.
+    pub fn cancel_inference_job(
+        &self,
+        job_id: RowId,
+        now_unix_micros: u64,
+    ) -> Result<InferenceJob, RuntimeError> {
+        self.transition_inference_job(job_id, now_unix_micros, |job| {
+            if matches!(
+                job.state,
+                InferenceJobState::Succeeded
+                    | InferenceJobState::FailedPermanent
+                    | InferenceJobState::Cancelled
+                    | InferenceJobState::Superseded
+            ) {
+                return Err(RuntimeError::InvalidInferenceJobTransition);
+            }
+            job.state = InferenceJobState::Cancelled;
+            job.last_failure = None;
+            clear_job_lease(job);
+            Ok(())
+        })
+    }
+
+    /// Supersedes every nonterminal obligation for one generated-value identity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] for invalid time, missing queue, or persistence failure.
+    pub fn supersede_inference_jobs(
+        &self,
+        generated_value_id: ObjectId,
+        now_unix_micros: u64,
+    ) -> Result<usize, RuntimeError> {
+        if now_unix_micros == 0 {
+            return Err(RuntimeError::InvalidInferenceJobTiming);
+        }
+        let queue = self.open_job_queue()?;
+        let transaction = self.transactions.begin(IsolationLevel::Snapshot)?;
+        let result = (|| {
+            let mut changed = 0;
+            for (job_id, record) in queue.heap.scan(transaction.snapshot)? {
+                let mut job = decode_job(job_id, &record)?;
+                if job.generated_value_id != generated_value_id
+                    || matches!(
+                        job.state,
+                        InferenceJobState::Succeeded
+                            | InferenceJobState::FailedPermanent
+                            | InferenceJobState::Cancelled
+                            | InferenceJobState::Superseded
+                    )
+                {
+                    continue;
+                }
+                job.state = InferenceJobState::Superseded;
+                job.last_failure = None;
+                job.updated_at_unix_micros = now_unix_micros;
+                clear_job_lease(&mut job);
+                update_job(&queue, transaction, &job)?;
+                changed += 1;
+            }
+            Ok(changed)
+        })();
+        finish_internal_transaction(&self.transactions, transaction, result)
+    }
+
+    fn transition_inference_job(
+        &self,
+        job_id: RowId,
+        now_unix_micros: u64,
+        mutation: impl FnOnce(&mut InferenceJob) -> Result<(), RuntimeError>,
+    ) -> Result<InferenceJob, RuntimeError> {
+        if now_unix_micros == 0 {
+            return Err(RuntimeError::InvalidInferenceJobTiming);
+        }
+        let queue = self.open_job_queue()?;
+        let transaction = self.transactions.begin(IsolationLevel::Snapshot)?;
+        let result = (|| {
+            let record = queue
+                .heap
+                .get(transaction.snapshot, job_id)
+                .map_err(|_| RuntimeError::InferenceJobNotFound(job_id))?;
+            let mut job = decode_job(job_id, &record)?;
+            mutation(&mut job)?;
+            job.updated_at_unix_micros = now_unix_micros;
+            update_job(&queue, transaction, &job)?;
+            Ok(job)
+        })();
+        finish_internal_transaction(&self.transactions, transaction, result)
+    }
+
+    /// Attaches a process-local adapter to one durable provider identity.
+    ///
+    /// Adapter instances and credentials are intentionally not durable. A
+    /// reopened runtime must attach its adapters again before inference.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] when the provider is absent, capabilities are
+    /// invalid, the adapter family disagrees with its catalog identity, or
+    /// synchronization is poisoned.
+    pub fn attach_model_provider(
+        &self,
+        provider_name: &str,
+        provider: Arc<dyn ModelProvider>,
+    ) -> Result<(), RuntimeError> {
+        let _serial = self.lock_catalog_serial()?;
+        let descriptor = self
+            .lock_catalog()?
+            .as_ref()
+            .and_then(|catalog| {
+                catalog.ai_objects.iter().find_map(|object| match object {
+                    AiCatalogObject::Provider(descriptor)
+                        if descriptor.name.eq_ignore_ascii_case(provider_name) =>
+                    {
+                        Some(descriptor.clone())
+                    }
+                    _ => None,
+                })
+            })
+            .ok_or_else(|| RuntimeError::AiObjectNotFound(provider_name.to_owned()))?;
+        let capabilities = provider.capabilities();
+        capabilities.validate()?;
+        if capabilities.provider_kind != descriptor.kind {
+            return Err(RuntimeError::Inference(
+                InferenceError::ProviderKindMismatch,
+            ));
+        }
+        self.lock_model_providers()?
+            .insert(descriptor.object_id, provider);
+        Ok(())
+    }
+
+    /// Detaches a process-local adapter without changing durable metadata.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] when the provider is absent or synchronization is poisoned.
+    pub fn detach_model_provider(&self, provider_name: &str) -> Result<(), RuntimeError> {
+        let descriptor = self
+            .lock_catalog()?
+            .as_ref()
+            .and_then(|catalog| {
+                catalog.ai_objects.iter().find_map(|object| match object {
+                    AiCatalogObject::Provider(descriptor)
+                        if descriptor.name.eq_ignore_ascii_case(provider_name) =>
+                    {
+                        Some(descriptor.clone())
+                    }
+                    _ => None,
+                })
+            })
+            .ok_or_else(|| RuntimeError::AiObjectNotFound(provider_name.to_owned()))?;
+        self.lock_model_providers()?.remove(&descriptor.object_id);
+        Ok(())
+    }
+
+    /// Executes one exact catalog model through an attached governed adapter.
+    ///
+    /// Catalog and adapter locks are released before secret resolution and
+    /// inference. The call does not hold database latches or a write lock and
+    /// does not create a transactional AI obligation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] for missing identities/adapters or any governed
+    /// capability, egress, secret, limit, cancellation, identity, or provider failure.
+    pub fn infer_model(
+        &self,
+        request: GovernedInferenceRequest<'_>,
+        secret_resolver: &dyn SecretResolver,
+        cancellation: &InferenceCancellationToken,
+    ) -> Result<InferenceReport, RuntimeError> {
+        let (model, provider_descriptor) = {
+            let catalog = self.lock_catalog()?;
+            let catalog = catalog.as_ref().ok_or_else(|| {
+                RuntimeError::AiObjectNotFound(format!(
+                    "{}@{}",
+                    request.model_name, request.model_version
+                ))
+            })?;
+            let model = catalog
+                .ai_objects
+                .iter()
+                .find_map(|object| match object {
+                    AiCatalogObject::Model(model)
+                        if model.name.eq_ignore_ascii_case(request.model_name)
+                            && model.version == request.model_version =>
+                    {
+                        Some(model.clone())
+                    }
+                    _ => None,
+                })
+                .ok_or_else(|| {
+                    RuntimeError::AiObjectNotFound(format!(
+                        "{}@{}",
+                        request.model_name, request.model_version
+                    ))
+                })?;
+            let provider_descriptor = catalog
+                .ai_objects
+                .iter()
+                .find_map(|object| match object {
+                    AiCatalogObject::Provider(provider)
+                        if provider.object_id == model.provider_id =>
+                    {
+                        Some(provider.clone())
+                    }
+                    _ => None,
+                })
+                .ok_or(RuntimeError::IntegrityViolation(
+                    "model provider identity is absent",
+                ))?;
+            (model, provider_descriptor)
+        };
+        let provider = self
+            .lock_model_providers()?
+            .get(&provider_descriptor.object_id)
+            .cloned()
+            .ok_or_else(|| {
+                RuntimeError::ModelProviderNotAttached(provider_descriptor.name.clone())
+            })?;
+        Ok(execute_inference(
+            provider.as_ref(),
+            InferenceExecution {
+                provider_descriptor: &provider_descriptor,
+                model: &model,
+                input: request.input,
+                budget: request.budget,
+                egress_policy: request.egress_policy,
+                secret_resolver,
+                cancellation,
+            },
+        )?)
+    }
+
+    /// Drops one exact immutable model version.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] when the version is absent or publication fails.
+    pub fn drop_model(&self, name: &str, version: &str) -> Result<(), RuntimeError> {
+        let name = name.to_owned();
+        let version = version.to_owned();
+        self.publish_ai_mutation(move |snapshot| {
+            let model_id = resolve_model_id(snapshot, &name, &version)?;
+            if snapshot.ai_objects.iter().any(
+                |object| matches!(object, AiCatalogObject::GeneratedValue(value) if value.model_id == model_id),
+            ) {
+                return Err(RuntimeError::AiObjectInUse(format!("{name}@{version}")));
+            }
+            snapshot.ai_objects.retain(|object| {
+                !matches!(object, AiCatalogObject::Model(model)
+                    if model.name.eq_ignore_ascii_case(&name) && model.version == version)
+            });
+            Ok(())
+        })
+    }
+
+    /// Drops one exact immutable prompt version.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] when the version is absent or publication fails.
+    pub fn drop_prompt(&self, name: &str, version: &str) -> Result<(), RuntimeError> {
+        let name = name.to_owned();
+        let version = version.to_owned();
+        self.publish_ai_mutation(move |snapshot| {
+            let prompt_id = resolve_prompt_id(snapshot, &name, &version)?;
+            if snapshot.ai_objects.iter().any(
+                |object| matches!(object, AiCatalogObject::GeneratedValue(value) if value.prompt_id == Some(prompt_id)),
+            ) {
+                return Err(RuntimeError::AiObjectInUse(format!("{name}@{version}")));
+            }
+            snapshot.ai_objects.retain(|object| {
+                !matches!(object, AiCatalogObject::Prompt(prompt)
+                    if prompt.name.eq_ignore_ascii_case(&name) && prompt.version == version)
+            });
+            Ok(())
+        })
+    }
+
+    /// Drops one provider only when no model version references it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] when the provider is absent, referenced, or publication fails.
+    pub fn drop_model_provider(&self, name: &str) -> Result<(), RuntimeError> {
+        let name = name.to_owned();
+        let provider_id = self.publish_ai_mutation(move |snapshot| {
+            let provider_id = snapshot
+                .ai_objects
+                .iter()
+                .find_map(|object| match object {
+                    AiCatalogObject::Provider(provider)
+                        if provider.name.eq_ignore_ascii_case(&name) =>
+                    {
+                        Some(provider.object_id)
+                    }
+                    _ => None,
+                })
+                .ok_or_else(|| RuntimeError::AiObjectNotFound(name.clone()))?;
+            if snapshot.ai_objects.iter().any(
+                |object| matches!(object, AiCatalogObject::Model(model) if model.provider_id == provider_id),
+            ) {
+                return Err(RuntimeError::AiObjectInUse(name));
+            }
+            snapshot
+                .ai_objects
+                .retain(|object| object.object_id() != provider_id);
+            Ok(provider_id)
+        })?;
+        self.lock_model_providers()?.remove(&provider_id);
+        Ok(())
     }
 
     /// Creates, synchronizes, and catalog-registers one authoritative vector record.
@@ -2181,6 +3427,13 @@ impl TransactionalRuntime {
         if Arc::strong_count(table) != 1 {
             return Err(RuntimeError::TableInUse(name.to_owned()));
         }
+        if current.ai_objects.iter().any(|object| {
+            matches!(object, AiCatalogObject::GeneratedValue(value)
+                if value.output_table_id == table_id
+                    || value.sources.iter().any(|source| source.table_id == table_id))
+        }) {
+            return Err(RuntimeError::AiObjectInUse(name.to_owned()));
+        }
         let mut next = current.clone();
         let index_ids: Vec<_> = next
             .indexes
@@ -2265,11 +3518,17 @@ impl TransactionalRuntime {
         let mut catalog_state = self.lock_catalog()?;
         let tables = self.lock_tables()?;
         let indexes = self.lock_indexes()?;
+        let job_queue = self.lock_job_queue()?;
         self.pool.flush_all()?;
         let mut next = catalog_state.clone().unwrap_or_else(empty_catalog);
         let mut objects: Vec<_> = std::mem::take(&mut next.objects)
             .into_iter()
-            .filter(|object| !matches!(object.kind, ObjectKind::Table | ObjectKind::Index))
+            .filter(|object| {
+                !matches!(
+                    object.kind,
+                    ObjectKind::Table | ObjectKind::Index | ObjectKind::AiJobQueue
+                )
+            })
             .collect();
         for descriptor in &next.tables {
             let table = tables
@@ -2286,6 +3545,18 @@ impl TransactionalRuntime {
                 kind: ObjectKind::Index,
                 root: descriptor.root,
                 pages: index.reachable_pages()?,
+            });
+        }
+        if let Some(queue) = job_queue.as_ref() {
+            let mut pages = queue.heap.reachable_pages()?;
+            pages.extend(queue.idempotency_index.reachable_pages()?);
+            pages.sort_unstable();
+            pages.dedup();
+            objects.push(OwnedObject {
+                object_id: queue.descriptor.storage_id,
+                kind: ObjectKind::AiJobQueue,
+                root: queue.descriptor.heap_root,
+                pages,
             });
         }
         objects.sort_by_key(|object| object.object_id);
@@ -2944,6 +4215,30 @@ impl TransactionalRuntime {
                     .collect()
             })
             .unwrap_or_default();
+        let job_queue = catalog
+            .as_ref()
+            .and_then(|catalog| {
+                catalog.ai_objects.iter().find_map(|object| match object {
+                    AiCatalogObject::JobQueue(descriptor) => Some(*descriptor),
+                    _ => None,
+                })
+            })
+            .map(|descriptor| -> Result<RuntimeJobQueue, RuntimeError> {
+                Ok(RuntimeJobQueue {
+                    descriptor,
+                    heap: Arc::new(TransactionalHeap::open_from_directory(
+                        Arc::clone(&pool),
+                        Arc::clone(&transactions),
+                        descriptor.heap_root,
+                    )?),
+                    idempotency_index: Arc::new(BPlusTree::open(
+                        Arc::clone(&pool),
+                        Arc::clone(&transactions),
+                        descriptor.idempotency_index_root,
+                    )?),
+                })
+            })
+            .transpose()?;
         Ok(Self {
             database_path,
             pool,
@@ -2954,6 +4249,8 @@ impl TransactionalRuntime {
             tables: Mutex::new(tables),
             indexes: Mutex::new(indexes),
             statistics: Mutex::new(statistics),
+            model_providers: Mutex::new(HashMap::new()),
+            job_queue: Mutex::new(job_queue),
             catalog_serial: Mutex::new(()),
             checkpoint_lsn: AtomicU64::new(checkpoint_lsn),
             legacy_catalog,
@@ -2964,6 +4261,99 @@ impl TransactionalRuntime {
         self.catalog
             .lock()
             .map_err(|_| RuntimeError::Poisoned("system catalog"))
+    }
+
+    fn lock_model_providers(&self) -> Result<MutexGuard<'_, RuntimeModelProviders>, RuntimeError> {
+        self.model_providers
+            .lock()
+            .map_err(|_| RuntimeError::Poisoned("model provider registry"))
+    }
+
+    fn lock_job_queue(&self) -> Result<MutexGuard<'_, Option<RuntimeJobQueue>>, RuntimeError> {
+        self.job_queue
+            .lock()
+            .map_err(|_| RuntimeError::Poisoned("inference job queue"))
+    }
+
+    fn open_job_queue(&self) -> Result<RuntimeJobQueue, RuntimeError> {
+        self.lock_job_queue()?
+            .clone()
+            .ok_or(RuntimeError::InferenceJobQueueNotInitialized)
+    }
+
+    fn mutate_leased_job(
+        &self,
+        lease: &InferenceJobLease,
+        now_unix_micros: u64,
+        mutation: impl FnOnce(&mut InferenceJob) -> Result<(), RuntimeError>,
+    ) -> Result<InferenceJob, RuntimeError> {
+        if now_unix_micros == 0 {
+            return Err(RuntimeError::InvalidInferenceJobTiming);
+        }
+        let queue = self.open_job_queue()?;
+        let transaction = self.transactions.begin(IsolationLevel::Snapshot)?;
+        let result = (|| {
+            let record = queue.heap.get(transaction.snapshot, lease.job.job_id)?;
+            let mut job = decode_job(lease.job.job_id, &record)?;
+            if job.state != InferenceJobState::Running
+                || job.lease_owner.as_deref() != Some(lease.worker_id.as_str())
+                || job.lease_epoch != lease.lease_epoch
+                || job.lease_expires_unix_micros <= now_unix_micros
+            {
+                return Err(RuntimeError::InferenceJobLeaseRejected);
+            }
+            mutation(&mut job)?;
+            job.updated_at_unix_micros = now_unix_micros;
+            update_job(&queue, transaction, &job)?;
+            Ok(job)
+        })();
+        finish_internal_transaction(&self.transactions, transaction, result)
+    }
+
+    fn publish_ai_mutation<T>(
+        &self,
+        mutation: impl FnOnce(&mut SystemCatalogSnapshot) -> Result<T, RuntimeError>,
+    ) -> Result<T, RuntimeError> {
+        let _serial = self.lock_catalog_serial()?;
+        let _clean = self.transactions.begin_clean_maintenance()?;
+        if self.legacy_catalog {
+            return Err(RuntimeError::LegacyCatalogRequiresMigration);
+        }
+        let mut catalog = self.lock_catalog()?;
+        let mut next = catalog.clone().unwrap_or_else(empty_catalog);
+        let result = mutation(&mut next)?;
+        next.generation = next
+            .generation
+            .checked_add(1)
+            .ok_or(RuntimeError::IdentityExhausted)?;
+        next.ai_objects.sort_by_key(AiCatalogObject::object_id);
+        next.validate()?;
+        SystemCatalog::publish(Arc::clone(&self.pool), next.clone())?;
+        *catalog = Some(next);
+        Ok(result)
+    }
+
+    fn mutate_generated_value(
+        &self,
+        object_id: ObjectId,
+        mutation: impl FnOnce(&mut GeneratedValueDescriptor) -> Result<(), RuntimeError>,
+    ) -> Result<GeneratedValueDescriptor, RuntimeError> {
+        self.publish_ai_mutation(move |snapshot| {
+            let value = snapshot
+                .ai_objects
+                .iter_mut()
+                .find_map(|object| match object {
+                    AiCatalogObject::GeneratedValue(value) if value.object_id == object_id => {
+                        Some(value)
+                    }
+                    _ => None,
+                })
+                .ok_or_else(|| {
+                    RuntimeError::AiObjectNotFound(format!("generated-value:{}", object_id.get()))
+                })?;
+            mutation(value)?;
+            Ok(value.clone())
+        })
     }
 
     fn lock_tables(&self) -> Result<MutexGuard<'_, HashMap<ObjectId, RuntimeTable>>, RuntimeError> {
@@ -3089,7 +4479,251 @@ fn empty_catalog() -> SystemCatalogSnapshot {
         vector_segments: Vec::new(),
         hnsw_indexes: Vec::new(),
         full_text_indexes: Vec::new(),
+        ai_objects: Vec::new(),
     }
+}
+
+fn allocate_catalog_object_id(
+    catalog: &mut SystemCatalogSnapshot,
+) -> Result<ObjectId, RuntimeError> {
+    let object_id = ObjectId::new(catalog.next_object_id).ok_or(RuntimeError::IdentityExhausted)?;
+    catalog.next_object_id = catalog
+        .next_object_id
+        .checked_add(1)
+        .ok_or(RuntimeError::IdentityExhausted)?;
+    Ok(object_id)
+}
+
+fn find_generated_value(
+    catalog: Option<&SystemCatalogSnapshot>,
+    object_id: ObjectId,
+) -> Result<&GeneratedValueDescriptor, RuntimeError> {
+    catalog
+        .and_then(|catalog| {
+            catalog.ai_objects.iter().find_map(|object| match object {
+                AiCatalogObject::GeneratedValue(value) if value.object_id == object_id => {
+                    Some(value)
+                }
+                _ => None,
+            })
+        })
+        .ok_or_else(|| {
+            RuntimeError::AiObjectNotFound(format!("generated-value:{}", object_id.get()))
+        })
+}
+
+fn generated_dependency_hash(value: &GeneratedValueDescriptor) -> ContentHash {
+    let mut bytes = Vec::with_capacity(128 + value.sources.len() * 64);
+    bytes.extend_from_slice(&value.object_id.get().to_le_bytes());
+    bytes.extend_from_slice(&value.output_table_id.get().to_le_bytes());
+    bytes.extend_from_slice(&value.output_row_id.to_le_bytes());
+    bytes.extend_from_slice(&value.output_column_id.get().to_le_bytes());
+    bytes.extend_from_slice(&value.model_id.get().to_le_bytes());
+    bytes.extend_from_slice(&value.prompt_id.map_or(0, ObjectId::get).to_le_bytes());
+    bytes.extend_from_slice(&value.parameters_hash.bytes());
+    for source in &value.sources {
+        bytes.extend_from_slice(&source.table_id.get().to_le_bytes());
+        bytes.extend_from_slice(&source.row_id.to_le_bytes());
+        bytes.extend_from_slice(&source.column_id.get().to_le_bytes());
+        bytes.extend_from_slice(&source.source_version.to_le_bytes());
+        bytes.extend_from_slice(&source.source_hash.bytes());
+    }
+    ContentHash::sha256(&bytes)
+}
+
+fn valid_job_worker(worker_id: &str) -> bool {
+    !worker_id.is_empty() && worker_id.len() <= 255 && !worker_id.chars().any(char::is_control)
+}
+
+fn clear_job_lease(job: &mut InferenceJob) {
+    job.lease_owner = None;
+    job.lease_expires_unix_micros = 0;
+    job.next_attempt_unix_micros = 0;
+}
+
+fn update_job(
+    queue: &RuntimeJobQueue,
+    transaction: Transaction,
+    job: &InferenceJob,
+) -> Result<(), RuntimeError> {
+    queue.heap.update(
+        transaction,
+        job.job_id,
+        RowMetadata {
+            schema_version: JOB_SCHEMA_VERSION,
+            ..RowMetadata::default()
+        },
+        &encode_job(job)?,
+    )?;
+    Ok(())
+}
+
+fn finish_internal_transaction<T>(
+    transactions: &TransactionManager,
+    transaction: Transaction,
+    result: Result<T, RuntimeError>,
+) -> Result<T, RuntimeError> {
+    match result {
+        Ok(value) => {
+            transactions.commit(transaction)?;
+            Ok(value)
+        }
+        Err(error) => {
+            transactions.abort(transaction)?;
+            Err(error)
+        }
+    }
+}
+
+fn resolve_named_column(
+    catalog: &SystemCatalogSnapshot,
+    table_name: &str,
+    column_name: &str,
+) -> Result<(ObjectId, ColumnId), RuntimeError> {
+    let table = catalog
+        .tables
+        .iter()
+        .find(|table| table.name.eq_ignore_ascii_case(table_name))
+        .ok_or_else(|| RuntimeError::TableNotFound(table_name.to_owned()))?;
+    let column = table
+        .columns
+        .iter()
+        .find(|column| column.name.eq_ignore_ascii_case(column_name))
+        .ok_or_else(|| RuntimeError::ColumnNotFound(column_name.to_owned()))?;
+    Ok((table.object_id, column.column_id))
+}
+
+fn resolve_model_id(
+    catalog: &SystemCatalogSnapshot,
+    name: &str,
+    version: &str,
+) -> Result<ObjectId, RuntimeError> {
+    catalog
+        .ai_objects
+        .iter()
+        .find_map(|object| match object {
+            AiCatalogObject::Model(model)
+                if model.name.eq_ignore_ascii_case(name) && model.version == version =>
+            {
+                Some(model.object_id)
+            }
+            _ => None,
+        })
+        .ok_or_else(|| RuntimeError::AiObjectNotFound(format!("{name}@{version}")))
+}
+
+fn resolve_prompt_id(
+    catalog: &SystemCatalogSnapshot,
+    name: &str,
+    version: &str,
+) -> Result<ObjectId, RuntimeError> {
+    catalog
+        .ai_objects
+        .iter()
+        .find_map(|object| match object {
+            AiCatalogObject::Prompt(prompt)
+                if prompt.name.eq_ignore_ascii_case(name) && prompt.version == version =>
+            {
+                Some(prompt.object_id)
+            }
+            _ => None,
+        })
+        .ok_or_else(|| RuntimeError::AiObjectNotFound(format!("{name}@{version}")))
+}
+
+fn invalid_generated_transition(
+    value: &GeneratedValueDescriptor,
+    requested: GeneratedValueState,
+) -> RuntimeError {
+    RuntimeError::InvalidGeneratedValueTransition {
+        object_id: value.object_id,
+        from: value.state,
+        requested,
+    }
+}
+
+fn invalidate_generated_values(
+    snapshot: &mut SystemCatalogSnapshot,
+    mut affected: impl FnMut(&GeneratedValueDescriptor) -> bool,
+    reason: GeneratedValueState,
+) -> usize {
+    let mut changed = 0;
+    let mut downstream = Vec::new();
+    let mut scheduled = HashSet::new();
+    for object in &mut snapshot.ai_objects {
+        let AiCatalogObject::GeneratedValue(value) = object else {
+            continue;
+        };
+        if !affected(value) || value.state == GeneratedValueState::Superseded {
+            continue;
+        }
+        changed += usize::from(apply_generated_invalidation(value, reason));
+        let output = (
+            value.output_table_id,
+            value.output_row_id,
+            value.output_column_id,
+        );
+        if scheduled.insert(output) {
+            downstream.push(output);
+        }
+    }
+    while let Some(output) = downstream.pop() {
+        for object in &mut snapshot.ai_objects {
+            let AiCatalogObject::GeneratedValue(value) = object else {
+                continue;
+            };
+            if value.state == GeneratedValueState::Superseded
+                || !value
+                    .sources
+                    .iter()
+                    .any(|source| (source.table_id, source.row_id, source.column_id) == output)
+            {
+                continue;
+            }
+            changed += usize::from(apply_generated_invalidation(
+                value,
+                GeneratedValueState::StaleSource,
+            ));
+            let dependent_output = (
+                value.output_table_id,
+                value.output_row_id,
+                value.output_column_id,
+            );
+            if scheduled.insert(dependent_output) {
+                downstream.push(dependent_output);
+            }
+        }
+    }
+    changed
+}
+
+fn apply_generated_invalidation(
+    value: &mut GeneratedValueDescriptor,
+    reason: GeneratedValueState,
+) -> bool {
+    let next = match value.state {
+        GeneratedValueState::Current => reason,
+        GeneratedValueState::StalePrompt
+            if matches!(
+                reason,
+                GeneratedValueState::StaleModel | GeneratedValueState::StaleSource
+            ) =>
+        {
+            reason
+        }
+        GeneratedValueState::StaleModel if reason == GeneratedValueState::StaleSource => reason,
+        GeneratedValueState::Pending
+        | GeneratedValueState::Running
+        | GeneratedValueState::FailedRetryable
+        | GeneratedValueState::Failed
+        | GeneratedValueState::Quarantined => GeneratedValueState::Superseded,
+        GeneratedValueState::StaleSource
+        | GeneratedValueState::StaleModel
+        | GeneratedValueState::StalePrompt
+        | GeneratedValueState::Superseded => return false,
+    };
+    value.state = next;
+    true
 }
 
 fn validate_hybrid_options(options: HybridSearchOptions) -> Result<(), RuntimeError> {
@@ -3393,6 +5027,8 @@ pub enum RuntimeError {
     FullTextPersistence(FullTextPersistenceError),
     /// Candidate construction, composition, or authorization failure.
     Candidate(CandidateSetError),
+    /// Governed inference negotiation or execution failure.
+    Inference(InferenceError),
     /// Requested table name is absent from the current catalog.
     TableNotFound(String),
     /// Requested column is absent from its table.
@@ -3407,6 +5043,39 @@ pub enum RuntimeError {
     HnswIndexNotFound(u64),
     /// Requested table/column has no full-text index to remove.
     FullTextIndexNotFound(String),
+    /// Requested provider, model version, or prompt version is absent.
+    AiObjectNotFound(String),
+    /// A provider cannot be removed while model versions reference it.
+    AiObjectInUse(String),
+    /// Durable provider exists but has no process-local adapter attached.
+    ModelProviderNotAttached(String),
+    /// Generated-value lifecycle transition is not legal from the current state.
+    InvalidGeneratedValueTransition {
+        /// Generated-value identity.
+        object_id: ObjectId,
+        /// Durable state observed by the mutation.
+        from: GeneratedValueState,
+        /// Requested destination state.
+        requested: GeneratedValueState,
+    },
+    /// Completed output evidence is missing a timestamp or final validation outcome.
+    InvalidGeneratedValueMaterialization,
+    /// Durable inference job queue has not been initialized.
+    InferenceJobQueueNotInitialized,
+    /// Durable inference job queue already exists.
+    InferenceJobQueueAlreadyInitialized,
+    /// The idempotency key already names a visible obligation.
+    InferenceJobAlreadyExists,
+    /// Requested job row is absent.
+    InferenceJobNotFound(RowId),
+    /// Worker, epoch, or expiration does not authorize the mutation.
+    InferenceJobLeaseRejected,
+    /// Job timing, retry, worker, or attempt bounds are invalid.
+    InvalidInferenceJobTiming,
+    /// Requested job lifecycle transition is illegal.
+    InvalidInferenceJobTransition,
+    /// Durable job row codec or invariant failure.
+    InferenceJob(InferenceJobError),
     /// Full-text indexing requires a text column.
     FullTextRequiresTextColumn(String),
     /// Full-text query field and selected source column disagree.
@@ -3455,6 +5124,7 @@ pub enum RuntimeError {
 }
 
 impl fmt::Display for RuntimeError {
+    #[allow(clippy::too_many_lines)] // Exhaustive public error rendering stays in one match.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Storage(source) => source.fmt(formatter),
@@ -3474,6 +5144,7 @@ impl fmt::Display for RuntimeError {
             Self::FullText(source) => source.fmt(formatter),
             Self::FullTextPersistence(source) => source.fmt(formatter),
             Self::Candidate(source) => source.fmt(formatter),
+            Self::Inference(source) => source.fmt(formatter),
             Self::TableNotFound(name) => write!(formatter, "table '{name}' does not exist"),
             Self::ColumnNotFound(name) => write!(formatter, "column '{name}' does not exist"),
             Self::IndexNotFound(name) => write!(formatter, "index '{name}' does not exist"),
@@ -3493,6 +5164,47 @@ impl fmt::Display for RuntimeError {
             Self::FullTextIndexNotFound(column) => {
                 write!(formatter, "column '{column}' has no full-text index")
             }
+            Self::AiObjectNotFound(name) => write!(formatter, "AI object '{name}' does not exist"),
+            Self::AiObjectInUse(name) => {
+                write!(formatter, "AI object '{name}' is still referenced")
+            }
+            Self::ModelProviderNotAttached(name) => {
+                write!(formatter, "model provider '{name}' has no attached adapter")
+            }
+            Self::InvalidGeneratedValueTransition {
+                object_id,
+                from,
+                requested,
+            } => write!(
+                formatter,
+                "generated value {} cannot transition from {from:?} to {requested:?}",
+                object_id.get()
+            ),
+            Self::InvalidGeneratedValueMaterialization => formatter.write_str(
+                "generated-value completion requires a timestamp and final validation outcome",
+            ),
+            Self::InferenceJobQueueNotInitialized => {
+                formatter.write_str("inference job queue is not initialized")
+            }
+            Self::InferenceJobQueueAlreadyInitialized => {
+                formatter.write_str("inference job queue is already initialized")
+            }
+            Self::InferenceJobAlreadyExists => {
+                formatter.write_str("inference job idempotency key already exists")
+            }
+            Self::InferenceJobNotFound(job_id) => {
+                write!(formatter, "inference job {} does not exist", job_id.get())
+            }
+            Self::InferenceJobLeaseRejected => {
+                formatter.write_str("inference job lease is stale or expired")
+            }
+            Self::InvalidInferenceJobTiming => {
+                formatter.write_str("inference job timing or attempt bounds are invalid")
+            }
+            Self::InvalidInferenceJobTransition => {
+                formatter.write_str("invalid inference job lifecycle transition")
+            }
+            Self::InferenceJob(source) => source.fmt(formatter),
             Self::FullTextRequiresTextColumn(column) => {
                 write!(formatter, "column '{column}' is not text-indexable")
             }
@@ -3576,6 +5288,8 @@ impl Error for RuntimeError {
             Self::FullText(source) => Some(source),
             Self::FullTextPersistence(source) => Some(source),
             Self::Candidate(source) => Some(source),
+            Self::Inference(source) => Some(source),
+            Self::InferenceJob(source) => Some(source),
             Self::Sql(source) => Some(source),
             Self::Planning(source) => Some(source),
             Self::Statistics(source) => Some(source),
@@ -3587,6 +5301,18 @@ impl Error for RuntimeError {
             | Self::VectorGenerationNotFound(_)
             | Self::HnswIndexNotFound(_)
             | Self::FullTextIndexNotFound(_)
+            | Self::AiObjectNotFound(_)
+            | Self::AiObjectInUse(_)
+            | Self::ModelProviderNotAttached(_)
+            | Self::InvalidGeneratedValueTransition { .. }
+            | Self::InvalidGeneratedValueMaterialization
+            | Self::InferenceJobQueueNotInitialized
+            | Self::InferenceJobQueueAlreadyInitialized
+            | Self::InferenceJobAlreadyExists
+            | Self::InferenceJobNotFound(_)
+            | Self::InferenceJobLeaseRejected
+            | Self::InvalidInferenceJobTiming
+            | Self::InvalidInferenceJobTransition
             | Self::FullTextRequiresTextColumn(_)
             | Self::FullTextSourceMismatch
             | Self::CandidateSourceMismatch
@@ -3604,6 +5330,16 @@ impl Error for RuntimeError {
             | Self::IntegrityViolation(_)
             | Self::Poisoned(_) => None,
         }
+    }
+}
+impl From<InferenceError> for RuntimeError {
+    fn from(value: InferenceError) -> Self {
+        Self::Inference(value)
+    }
+}
+impl From<InferenceJobError> for RuntimeError {
+    fn from(value: InferenceJobError) -> Self {
+        Self::InferenceJob(value)
     }
 }
 impl From<StorageError> for RuntimeError {
@@ -4356,6 +6092,58 @@ mod tests {
         HybridCandidateStrategy, JoinMethod, LogicalOperator, PhysicalOperator, StatisticsProvider,
         TableStatistics,
     };
+    use std::time::Duration;
+
+    struct RuntimeInferenceProvider {
+        kind: ModelProviderKind,
+        hash: ContentHash,
+    }
+
+    impl ModelProvider for RuntimeInferenceProvider {
+        fn capabilities(&self) -> coheryn_ai::ProviderCapabilities {
+            coheryn_ai::ProviderCapabilities {
+                provider_kind: self.kind,
+                execution_location: coheryn_ai::ExecutionLocation::Remote,
+                model_kinds: vec![ModelKind::Embedding],
+                max_input_bytes: 64,
+                max_output_bytes: 64,
+            }
+        }
+
+        fn infer(
+            &self,
+            request: coheryn_ai::ProviderRequest<'_>,
+            _cancellation: &InferenceCancellationToken,
+        ) -> Result<coheryn_ai::ProviderResponse, coheryn_ai::ProviderFailure> {
+            assert_eq!(request.model.version, "2.1");
+            assert_eq!(request.credential.unwrap().expose(), b"runtime-secret");
+            Ok(coheryn_ai::ProviderResponse {
+                output: vec![1, 2, 3, 4],
+                executed_model_hash: self.hash,
+                usage: coheryn_ai::InferenceUsage {
+                    input_units: 2,
+                    output_units: 4,
+                    cost_microunits: 25,
+                },
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct RuntimeSecretResolver {
+        resolutions: std::sync::atomic::AtomicUsize,
+    }
+
+    impl SecretResolver for RuntimeSecretResolver {
+        fn resolve(
+            &self,
+            reference: &str,
+        ) -> Result<coheryn_ai::ResolvedSecret, coheryn_ai::SecretResolutionError> {
+            assert_eq!(reference, "env://COHERYN_MODEL_TOKEN");
+            self.resolutions.fetch_add(1, Ordering::Relaxed);
+            coheryn_ai::ResolvedSecret::new(b"runtime-secret".to_vec())
+        }
+    }
 
     fn execute_write(
         runtime: &TransactionalRuntime,
@@ -4795,6 +6583,552 @@ mod tests {
             reopened.open_table("documents"),
             Err(RuntimeError::TableNotFound(_))
         ));
+    }
+
+    #[test]
+    fn ai_identity_catalog_reopens_rejects_secrets_and_enforces_dependencies() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("ai-identities.coh");
+        let runtime = TransactionalRuntime::create(&path).unwrap();
+        let provider = runtime
+            .register_model_provider(ModelProviderRegistration {
+                name: "remote".into(),
+                kind: ModelProviderKind::OpenAiCompatibleHttp,
+                endpoint: Some("https://models.example.test/v1".into()),
+                secret_reference: Some("env://COHERYN_MODEL_TOKEN".into()),
+            })
+            .unwrap();
+        let model = runtime
+            .register_model(ModelRegistration {
+                name: "embedder".into(),
+                kind: ModelKind::Embedding,
+                version: "2.1".into(),
+                artifact_hash: ContentHash::sha256(b"embedder-2.1-contract"),
+                provider_name: "REMOTE".into(),
+                location: "text-embedding-v2".into(),
+                input_schema: "TEXT".into(),
+                output_schema: "VECTOR<F32,2>".into(),
+                embedding_dimensions: Some(2),
+                vector_space_id: Some(coheryn_vector::VectorSpaceId::new([19; 32]).unwrap()),
+                license_identifier: None,
+            })
+            .unwrap();
+        let prompt = runtime
+            .register_prompt(PromptRegistration {
+                name: "summary".into(),
+                version: "4".into(),
+                content: "Summarize {{history}}".into(),
+                input_variables: vec!["history".into()],
+                expected_output_schema: "TEXT".into(),
+            })
+            .unwrap();
+        assert_eq!(model.provider_id, provider.object_id);
+        assert_eq!(
+            prompt.content_hash,
+            ContentHash::sha256(prompt.content.as_bytes())
+        );
+        assert!(matches!(
+            runtime.drop_model_provider("remote"),
+            Err(RuntimeError::AiObjectInUse(name)) if name == "remote"
+        ));
+        assert!(matches!(
+            runtime.register_model_provider(ModelProviderRegistration {
+                name: "unsafe".into(),
+                kind: ModelProviderKind::CustomHttp,
+                endpoint: Some("https://user:password@example.test".into()),
+                secret_reference: None,
+            }),
+            Err(RuntimeError::Catalog(CatalogError::InvalidDescriptor(
+                "provider endpoint contains credentials"
+            )))
+        ));
+        drop(runtime);
+
+        let runtime = TransactionalRuntime::open(&path).unwrap();
+        assert_eq!(runtime.list_model_providers().unwrap(), vec![provider]);
+        assert_eq!(runtime.list_models().unwrap(), vec![model]);
+        assert_eq!(runtime.list_prompts().unwrap(), vec![prompt]);
+        runtime.drop_model("embedder", "2.1").unwrap();
+        runtime.drop_model_provider("remote").unwrap();
+        runtime.drop_prompt("summary", "4").unwrap();
+        assert!(runtime.list_model_providers().unwrap().is_empty());
+        assert!(runtime.list_models().unwrap().is_empty());
+        assert!(runtime.list_prompts().unwrap().is_empty());
+    }
+
+    #[test]
+    fn governed_inference_uses_exact_catalog_identity_and_process_local_adapter() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("governed-inference.coh");
+        let runtime = TransactionalRuntime::create(&path).unwrap();
+        runtime
+            .register_model_provider(ModelProviderRegistration {
+                name: "remote".into(),
+                kind: ModelProviderKind::OpenAiCompatibleHttp,
+                endpoint: Some("https://models.example.test/v1".into()),
+                secret_reference: Some("env://COHERYN_MODEL_TOKEN".into()),
+            })
+            .unwrap();
+        let hash = ContentHash::sha256(b"embedder-2.1-contract");
+        runtime
+            .register_model(ModelRegistration {
+                name: "embedder".into(),
+                kind: ModelKind::Embedding,
+                version: "2.1".into(),
+                artifact_hash: hash,
+                provider_name: "remote".into(),
+                location: "text-embedding-v2".into(),
+                input_schema: "TEXT".into(),
+                output_schema: "VECTOR<F32,4>".into(),
+                embedding_dimensions: Some(4),
+                vector_space_id: Some(coheryn_vector::VectorSpaceId::new([29; 32]).unwrap()),
+                license_identifier: None,
+            })
+            .unwrap();
+        let request = GovernedInferenceRequest {
+            model_name: "EMBEDDER",
+            model_version: "2.1",
+            input: b"hello",
+            budget: InferenceBudget::new(Duration::from_secs(1), 100, 64, 64).unwrap(),
+            egress_policy: DataEgressPolicy::AllowRemote,
+        };
+        let resolver = RuntimeSecretResolver::default();
+        let cancellation = InferenceCancellationToken::default();
+        assert!(matches!(
+            runtime.infer_model(request, &resolver, &cancellation),
+            Err(RuntimeError::ModelProviderNotAttached(name)) if name == "remote"
+        ));
+        assert!(matches!(
+            runtime.attach_model_provider(
+                "remote",
+                Arc::new(RuntimeInferenceProvider {
+                    kind: ModelProviderKind::Onnx,
+                    hash,
+                }),
+            ),
+            Err(RuntimeError::Inference(
+                InferenceError::ProviderKindMismatch
+            ))
+        ));
+        runtime
+            .attach_model_provider(
+                "REMOTE",
+                Arc::new(RuntimeInferenceProvider {
+                    kind: ModelProviderKind::OpenAiCompatibleHttp,
+                    hash,
+                }),
+            )
+            .unwrap();
+        let local_only = GovernedInferenceRequest {
+            egress_policy: DataEgressPolicy::LocalOnly,
+            ..request
+        };
+        assert!(matches!(
+            runtime.infer_model(local_only, &resolver, &cancellation),
+            Err(RuntimeError::Inference(InferenceError::RemoteEgressDenied))
+        ));
+        assert_eq!(resolver.resolutions.load(Ordering::Relaxed), 0);
+
+        let active = runtime
+            .transactions()
+            .begin(IsolationLevel::Snapshot)
+            .unwrap();
+        let report = runtime
+            .infer_model(request, &resolver, &cancellation)
+            .unwrap();
+        assert_eq!(report.output, vec![1, 2, 3, 4]);
+        assert_eq!(report.usage.cost_microunits, 25);
+        assert!(report.credential_used);
+        runtime.transactions().abort(active).unwrap();
+        drop(runtime);
+
+        let reopened = TransactionalRuntime::open(path).unwrap();
+        assert!(matches!(
+            reopened.infer_model(request, &resolver, &cancellation),
+            Err(RuntimeError::ModelProviderNotAttached(name)) if name == "remote"
+        ));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // One end-to-end fixture preserves dependency/state order.
+    fn generated_value_state_reopens_invalidates_and_enforces_transitions() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("generated-values.coh");
+        let runtime = TransactionalRuntime::create(&path).unwrap();
+        runtime
+            .create_table(
+                "documents",
+                vec![
+                    ColumnDefinition {
+                        name: "body".into(),
+                        logical_type: LogicalType::Text,
+                        nullable: false,
+                    },
+                    ColumnDefinition {
+                        name: "summary".into(),
+                        logical_type: LogicalType::Text,
+                        nullable: true,
+                    },
+                    ColumnDefinition {
+                        name: "headline".into(),
+                        logical_type: LogicalType::Text,
+                        nullable: true,
+                    },
+                ],
+            )
+            .unwrap();
+        runtime
+            .register_model_provider(ModelProviderRegistration {
+                name: "local".into(),
+                kind: ModelProviderKind::Onnx,
+                endpoint: None,
+                secret_reference: None,
+            })
+            .unwrap();
+        runtime
+            .register_model(ModelRegistration {
+                name: "summarizer".into(),
+                kind: ModelKind::Generative,
+                version: "1".into(),
+                artifact_hash: ContentHash::sha256(b"summarizer-v1"),
+                provider_name: "local".into(),
+                location: "summarizer.onnx".into(),
+                input_schema: "TEXT".into(),
+                output_schema: "TEXT".into(),
+                embedding_dimensions: None,
+                vector_space_id: None,
+                license_identifier: None,
+            })
+            .unwrap();
+        runtime
+            .register_prompt(PromptRegistration {
+                name: "summary_prompt".into(),
+                version: "3".into(),
+                content: "Summarize {{body}}".into(),
+                input_variables: vec!["body".into()],
+                expected_output_schema: "TEXT".into(),
+            })
+            .unwrap();
+        let registration = GeneratedValueRegistration {
+            output_table_name: "documents".into(),
+            output_row_id: 11,
+            output_column_name: "summary".into(),
+            sources: vec![GeneratedValueSourceRegistration {
+                table_name: "documents".into(),
+                row_id: 11,
+                column_name: "body".into(),
+                source_version: 4,
+                source_hash: ContentHash::sha256(b"body-v4"),
+            }],
+            model_name: "summarizer".into(),
+            model_version: "1".into(),
+            prompt: Some(GeneratedPromptReference {
+                name: "summary_prompt".into(),
+                version: "3".into(),
+            }),
+            parameters_hash: ContentHash::sha256(b"temperature=0"),
+        };
+        let pending = runtime
+            .register_generated_value(registration.clone())
+            .unwrap();
+        assert_eq!(pending.state, GeneratedValueState::Pending);
+        assert!(matches!(
+            runtime.register_generated_value(registration.clone()),
+            Err(RuntimeError::Catalog(CatalogError::InvalidDescriptor(
+                "duplicate active generated-value output"
+            )))
+        ));
+        assert!(matches!(
+            runtime.complete_generated_value(
+                pending.object_id,
+                GeneratedValueMaterialization {
+                    value_hash: ContentHash::sha256(b"summary"),
+                    generated_at_unix_micros: 10,
+                    validation: GeneratedValueValidation::Valid,
+                },
+            ),
+            Err(RuntimeError::InvalidGeneratedValueTransition {
+                from: GeneratedValueState::Pending,
+                requested: GeneratedValueState::Current,
+                ..
+            })
+        ));
+        runtime.begin_generated_value(pending.object_id).unwrap();
+        runtime
+            .fail_generated_value(pending.object_id, true)
+            .unwrap();
+        runtime.begin_generated_value(pending.object_id).unwrap();
+        let current = runtime
+            .complete_generated_value(
+                pending.object_id,
+                GeneratedValueMaterialization {
+                    value_hash: ContentHash::sha256(b"summary"),
+                    generated_at_unix_micros: 1_725_000_000_000_000,
+                    validation: GeneratedValueValidation::Valid,
+                },
+            )
+            .unwrap();
+        assert_eq!(current.state, GeneratedValueState::Current);
+        let downstream = runtime
+            .register_generated_value(GeneratedValueRegistration {
+                output_table_name: "documents".into(),
+                output_row_id: 11,
+                output_column_name: "headline".into(),
+                sources: vec![GeneratedValueSourceRegistration {
+                    table_name: "documents".into(),
+                    row_id: 11,
+                    column_name: "summary".into(),
+                    source_version: 1,
+                    source_hash: ContentHash::sha256(b"summary"),
+                }],
+                model_name: "summarizer".into(),
+                model_version: "1".into(),
+                prompt: None,
+                parameters_hash: ContentHash::sha256(b"headline-parameters"),
+            })
+            .unwrap();
+        runtime.begin_generated_value(downstream.object_id).unwrap();
+        runtime
+            .complete_generated_value(
+                downstream.object_id,
+                GeneratedValueMaterialization {
+                    value_hash: ContentHash::sha256(b"headline"),
+                    generated_at_unix_micros: 1_725_000_000_000_001,
+                    validation: GeneratedValueValidation::NotRequired,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            runtime
+                .invalidate_generated_values_for_prompt("SUMMARY_PROMPT", "3")
+                .unwrap(),
+            2
+        );
+        let invalidated = runtime.list_generated_values().unwrap();
+        assert_eq!(invalidated[0].state, GeneratedValueState::StalePrompt);
+        assert_eq!(invalidated[1].state, GeneratedValueState::StaleSource);
+        assert_eq!(
+            runtime
+                .invalidate_generated_values_for_model("SUMMARIZER", "1")
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            runtime
+                .invalidate_generated_values_for_source("DOCUMENTS", 11, "BODY")
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            runtime.list_generated_values().unwrap()[0].state,
+            GeneratedValueState::StaleSource
+        );
+        assert!(matches!(
+            runtime.drop_model("summarizer", "1"),
+            Err(RuntimeError::AiObjectInUse(_))
+        ));
+        assert!(matches!(
+            runtime.drop_prompt("summary_prompt", "3"),
+            Err(RuntimeError::AiObjectInUse(_))
+        ));
+        assert!(matches!(
+            runtime.drop_table("documents"),
+            Err(RuntimeError::AiObjectInUse(_))
+        ));
+        runtime
+            .supersede_generated_value(pending.object_id)
+            .unwrap();
+        let replacement = runtime.register_generated_value(registration).unwrap();
+        assert_ne!(replacement.object_id, pending.object_id);
+        drop(runtime);
+
+        let reopened = TransactionalRuntime::open(path).unwrap();
+        let values = reopened.list_generated_values().unwrap();
+        assert_eq!(values.len(), 3);
+        assert_eq!(values[0].state, GeneratedValueState::Superseded);
+        assert_eq!(values[1].state, GeneratedValueState::StaleSource);
+        assert_eq!(values[2].state, GeneratedValueState::Pending);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // One crash/retry fixture verifies the complete lease protocol.
+    fn inference_jobs_are_atomic_idempotent_fenced_and_restart_reclaimable() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("inference-jobs.coh");
+        let runtime = TransactionalRuntime::create(&path).unwrap();
+        let table = runtime
+            .create_table(
+                "documents",
+                vec![
+                    ColumnDefinition {
+                        name: "body".into(),
+                        logical_type: LogicalType::Text,
+                        nullable: false,
+                    },
+                    ColumnDefinition {
+                        name: "summary".into(),
+                        logical_type: LogicalType::Text,
+                        nullable: true,
+                    },
+                ],
+            )
+            .unwrap();
+        runtime
+            .register_model_provider(ModelProviderRegistration {
+                name: "local".into(),
+                kind: ModelProviderKind::Onnx,
+                endpoint: None,
+                secret_reference: None,
+            })
+            .unwrap();
+        runtime
+            .register_model(ModelRegistration {
+                name: "summarizer".into(),
+                kind: ModelKind::Generative,
+                version: "1".into(),
+                artifact_hash: ContentHash::sha256(b"summarizer-v1"),
+                provider_name: "local".into(),
+                location: "summarizer.onnx".into(),
+                input_schema: "TEXT".into(),
+                output_schema: "TEXT".into(),
+                embedding_dimensions: None,
+                vector_space_id: None,
+                license_identifier: None,
+            })
+            .unwrap();
+        let generated = runtime
+            .register_generated_value(GeneratedValueRegistration {
+                output_table_name: "documents".into(),
+                output_row_id: 1,
+                output_column_name: "summary".into(),
+                sources: vec![GeneratedValueSourceRegistration {
+                    table_name: "documents".into(),
+                    row_id: 1,
+                    column_name: "body".into(),
+                    source_version: 1,
+                    source_hash: ContentHash::sha256(b"body"),
+                }],
+                model_name: "summarizer".into(),
+                model_version: "1".into(),
+                prompt: None,
+                parameters_hash: ContentHash::sha256(b"parameters"),
+            })
+            .unwrap();
+        runtime.initialize_inference_job_queue().unwrap();
+        let registration = InferenceJobRegistration {
+            generated_value_id: generated.object_id,
+            idempotency_key: ContentHash::sha256(b"document-1-summary-v1"),
+            max_attempts: 3,
+            created_at_unix_micros: 1,
+            next_attempt_unix_micros: 1,
+        };
+
+        let aborted = runtime
+            .transactions()
+            .begin(IsolationLevel::Snapshot)
+            .unwrap();
+        table
+            .insert(
+                aborted,
+                RowMetadata::default(),
+                &[StoredValue::Text("aborted".into()), StoredValue::Null],
+            )
+            .unwrap();
+        runtime
+            .enqueue_inference_job(aborted, registration)
+            .unwrap();
+        runtime.transactions().abort(aborted).unwrap();
+
+        let committed = runtime
+            .transactions()
+            .begin(IsolationLevel::Snapshot)
+            .unwrap();
+        table
+            .insert(
+                committed,
+                RowMetadata::default(),
+                &[StoredValue::Text("body".into()), StoredValue::Null],
+            )
+            .unwrap();
+        let job = runtime
+            .enqueue_inference_job(committed, registration)
+            .unwrap();
+        runtime.transactions().commit(committed).unwrap();
+        let reader = runtime
+            .transactions()
+            .begin(IsolationLevel::Snapshot)
+            .unwrap();
+        assert_eq!(table.scan(reader.snapshot).unwrap().len(), 1);
+        assert_eq!(
+            runtime.list_inference_jobs(reader.snapshot).unwrap(),
+            vec![job]
+        );
+        runtime.transactions().abort(reader).unwrap();
+
+        let duplicate = runtime
+            .transactions()
+            .begin(IsolationLevel::Snapshot)
+            .unwrap();
+        assert!(matches!(
+            runtime.enqueue_inference_job(duplicate, registration),
+            Err(RuntimeError::InferenceJobAlreadyExists)
+        ));
+        runtime.transactions().abort(duplicate).unwrap();
+
+        let first_lease = runtime
+            .claim_inference_job("worker-a", 100, 10)
+            .unwrap()
+            .unwrap();
+        assert_eq!(first_lease.lease_epoch, 1);
+        drop(table);
+        drop(runtime);
+
+        let runtime = TransactionalRuntime::open(&path).unwrap();
+        let second_lease = runtime
+            .claim_inference_job("worker-b", 111, 10)
+            .unwrap()
+            .unwrap();
+        assert_eq!(second_lease.lease_epoch, 2);
+        assert_eq!(second_lease.job.attempts, 2);
+        assert!(matches!(
+            runtime.complete_inference_job(&first_lease, first_lease.job.dependency_hash, 112),
+            Err(RuntimeError::InferenceJobLeaseRejected)
+        ));
+        let retryable = runtime
+            .fail_inference_job(
+                &second_lease,
+                InferenceJobFailure::ProviderUnavailable,
+                Some(5),
+                112,
+            )
+            .unwrap();
+        assert_eq!(retryable.state, InferenceJobState::FailedRetryable);
+        assert!(runtime
+            .claim_inference_job("worker-c", 116, 10)
+            .unwrap()
+            .is_none());
+        let third_lease = runtime
+            .claim_inference_job("worker-c", 117, 10)
+            .unwrap()
+            .unwrap();
+        assert_eq!(third_lease.lease_epoch, 3);
+        let succeeded = runtime
+            .complete_inference_job(&third_lease, third_lease.job.dependency_hash, 118)
+            .unwrap();
+        assert_eq!(succeeded.state, InferenceJobState::Succeeded);
+        runtime.checkpoint().unwrap();
+        drop(runtime);
+
+        let reopened = TransactionalRuntime::open(path).unwrap();
+        let reader = reopened
+            .transactions()
+            .begin(IsolationLevel::Snapshot)
+            .unwrap();
+        let jobs = reopened.list_inference_jobs(reader.snapshot).unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].state, InferenceJobState::Succeeded);
+        assert_eq!(jobs[0].attempts, 3);
+        reopened.transactions().abort(reader).unwrap();
     }
 
     #[test]

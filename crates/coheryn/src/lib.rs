@@ -10,6 +10,7 @@ use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
 mod admin;
+mod ai_jobs;
 mod backup;
 mod runtime;
 mod secondary_index;
@@ -21,7 +22,17 @@ pub use admin::{
     HnswFallbackReason, HybridSearchOptions, ReindexReport, RuntimeVacuumReport, TableVacuumReport,
     VacuumOptions, VectorCompactionReport,
 };
+pub use ai_jobs::{
+    InferenceJob, InferenceJobError, InferenceJobFailure, InferenceJobLease, InferenceJobState,
+};
 pub use backup::{BackupError, BackupReport, RestoreReport};
+pub use coheryn_ai::{
+    DataEgressPolicy, DenySecretResolver, ExactModelIdentity, ExecutionLocation, InferenceBudget,
+    InferenceCancellationToken, InferenceError, InferenceExecution, InferenceReport,
+    InferenceUsage, ModelProvider, ProviderCapabilities, ProviderFailure, ProviderRequest,
+    ProviderResponse, ResolvedSecret, SecretResolutionError, SecretResolver,
+    MAX_PROVIDER_MODEL_KINDS,
+};
 pub use coheryn_candidate::{
     AuthorizedCandidateSet, Candidate, CandidateBatches, CandidateEvidence, CandidateMapError,
     CandidateScore, CandidateSet, CandidateSetError, RankFusionSourceReport, RankSourceId,
@@ -30,10 +41,13 @@ pub use coheryn_candidate::{
     VECTOR_RANK_SOURCE,
 };
 pub use coheryn_catalog::{
-    ColumnDescriptor, ColumnId, ColumnStatisticsDescriptor, FullTextIndexDescriptor,
-    FullTextIndexState, HnswIndexDescriptor, HnswIndexState, IndexDescriptor, LogicalType,
-    ObjectId, ObjectKind, OwnedObject, OwnershipCatalog, ReclamationReport, SystemCatalog,
-    SystemCatalogSnapshot, TableDescriptor, TableStatisticsDescriptor, VectorSegmentDescriptor,
+    AiCatalogObject, ColumnDescriptor, ColumnId, ColumnStatisticsDescriptor, ContentHash,
+    FullTextIndexDescriptor, FullTextIndexState, GeneratedValueDescriptor, GeneratedValueSource,
+    GeneratedValueState, GeneratedValueValidation, HnswIndexDescriptor, HnswIndexState,
+    IndexDescriptor, InferenceJobQueueDescriptor, LogicalType, ModelDescriptor, ModelKind,
+    ModelProviderDescriptor, ModelProviderKind, ObjectId, ObjectKind, OwnedObject,
+    OwnershipCatalog, PromptDescriptor, ReclamationReport, SystemCatalog, SystemCatalogSnapshot,
+    TableDescriptor, TableStatisticsDescriptor, VectorSegmentDescriptor,
 };
 pub use coheryn_fulltext::{
     open_full_text_segment, publish_full_text_segment, Bm25Parameters, FieldId,
@@ -66,8 +80,10 @@ pub use coheryn_sql::{
 };
 pub use coheryn_table::{TransactionalHeap, TransactionalHeapError, VacuumReport};
 pub use runtime::{
-    ColumnDefinition, EmbeddedStore, PhysicalQueryResult, RuntimeError, RuntimeIndex, RuntimeTable,
-    TransactionalRuntime,
+    ColumnDefinition, EmbeddedStore, GeneratedPromptReference, GeneratedValueMaterialization,
+    GeneratedValueRegistration, GeneratedValueSourceRegistration, GovernedInferenceRequest,
+    InferenceJobRegistration, ModelProviderRegistration, ModelRegistration, PhysicalQueryResult,
+    PromptRegistration, RuntimeError, RuntimeIndex, RuntimeTable, TransactionalRuntime,
 };
 pub use secondary_index::IndexCodecError;
 

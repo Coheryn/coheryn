@@ -13,6 +13,7 @@ coheryn-fulltext = { path = "../coheryn-fulltext" }
 coheryn-page = { path = "../coheryn-page" }
 coheryn-storage = { path = "../coheryn-storage" }
 coheryn-vector = { path = "../coheryn-vector" }
+sha2.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

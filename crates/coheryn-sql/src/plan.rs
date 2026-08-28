@@ -648,6 +648,7 @@ mod tests {
             vector_segments: Vec::new(),
             hnsw_indexes: Vec::new(),
             full_text_indexes: Vec::new(),
+            ai_objects: Vec::new(),
         }
     }
 

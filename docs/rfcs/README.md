@@ -29,6 +29,10 @@ Pre-V1 persistent contracts may change only through a new or superseding RFC plu
 | [RFC-0009](0009-hnsw.md) | Native HNSW derived-index lifecycle | Accepted; construction/traversal implemented (pre-V1) |
 | [RFC-0010](0010-query-pipeline-and-execution.md) | Query pipeline and direct/batch execution interfaces | Accepted |
 | [RFC-0011](0011-candidate-set.md) | Typed candidate composition and authorization ordering | Accepted; SQL execution implemented (pre-V1) |
+| [RFC-0012](0012-ai-value-model.md) | Durable AI-generated value identity and state model | Accepted; metadata foundation implemented (pre-V1) |
+| [RFC-0013](0013-ai-consistency.md) | AI consistency and durable inference obligations | Accepted; asynchronous job foundation implemented (pre-V1) |
+| [RFC-0014](0014-model-objects-and-providers.md) | Durable model versions and secret-safe provider identities | Accepted; catalog and governed execution implemented (pre-V1) |
+| [RFC-0015](0015-prompt-objects.md) | Immutable versioned prompt identities | Accepted; catalog foundation implemented (pre-V1) |
 | [RFC-0021](0021-full-text-search.md) | Native full-text tokenization, postings, and BM25 | Accepted; durable lifecycle implemented (pre-V1) |
 | [RFC-0022](0022-hybrid-retrieval.md) | Native authorization-safe hybrid retrieval and rank fusion | Accepted; runtime, SQL, and filter-aware planning implemented (pre-V1) |
 | [RFC-0020](0020-backup-and-recovery.md) | Backup and recovery | Implemented (pre-V1) |
@@ -45,10 +49,6 @@ The remaining architecture RFCs are created just before their owning milestone, 
 
 | RFC | Decision | Required before |
 |---|---|---|
-| RFC-0012 | AI value model | M5 AI state |
-| RFC-0013 | AI consistency | M5 generated values/jobs |
-| RFC-0014 | Model objects | M5 model catalog |
-| RFC-0015 | Prompt objects | M5 prompt catalog |
 | RFC-0016 | Provenance | M5 lineage |
 | RFC-0017 | Coheryn Memory | M6 agent memory |
 | RFC-0018 | Model migration | M5 model migration |

@@ -11,6 +11,7 @@ repository.workspace = true
 crc32c.workspace = true
 coheryn-buffer = { path = "../coheryn-buffer" }
 coheryn-btree = { path = "../coheryn-btree" }
+coheryn-ai = { path = "../coheryn-ai" }
 coheryn-candidate = { path = "../coheryn-candidate" }
 coheryn-catalog = { path = "../coheryn-catalog" }
 coheryn-fulltext = { path = "../coheryn-fulltext" }

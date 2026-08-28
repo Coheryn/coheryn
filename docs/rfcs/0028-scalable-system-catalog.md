@@ -179,6 +179,23 @@ M3A exit tests cover:
 
 ## Deferred work
 
+Catalog version 7, governed by RFC-0014 and RFC-0015, appends page-free
+provider/model/prompt identity descriptors while preserving version-2-through-
+version-6 decoding. AI identities share the never-reused object watermark but
+do not appear in physical ownership descriptors until a future object owns
+pages.
+
+Catalog version 8, governed by RFC-0012, adds generated-value control metadata
+as AI-object tag 4. Version 7 remains readable and writable for provider, model,
+and prompt objects but refuses generated-value records. Generated metadata owns
+no payload pages; application output remains in ordinary authoritative storage.
+
+Catalog version 9, governed by RFC-0013, adds the singleton inference-job queue
+as AI-object tag 5. The page-free queue identity names a distinct physical
+ownership object whose pages are the reachable union of one transactional heap
+and its idempotency B+Tree+. Version 8 remains readable but refuses queue
+metadata.
+
 RFC-0010 defines SQL syntax, binding, logical plans, expression/default
 serialization, and DDL statements. Transactional schema changes, online index
 builds and migration execution are later M3 packages. M3H's RFC-0027

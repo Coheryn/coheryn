@@ -4,9 +4,12 @@ mod model;
 mod system;
 
 pub use model::{
-    ColumnDescriptor, ColumnId, ColumnStatisticsDescriptor, FullTextIndexDescriptor,
-    FullTextIndexState, HnswIndexDescriptor, HnswIndexState, IndexDescriptor, LogicalType,
-    SystemCatalogSnapshot, TableDescriptor, TableStatisticsDescriptor, VectorSegmentDescriptor,
+    AiCatalogObject, ColumnDescriptor, ColumnId, ColumnStatisticsDescriptor, ContentHash,
+    FullTextIndexDescriptor, FullTextIndexState, GeneratedValueDescriptor, GeneratedValueSource,
+    GeneratedValueState, GeneratedValueValidation, HnswIndexDescriptor, HnswIndexState,
+    IndexDescriptor, InferenceJobQueueDescriptor, LogicalType, ModelDescriptor, ModelKind,
+    ModelProviderDescriptor, ModelProviderKind, PromptDescriptor, SystemCatalogSnapshot,
+    TableDescriptor, TableStatisticsDescriptor, VectorSegmentDescriptor,
 };
 pub use system::SystemCatalog;
 
@@ -65,6 +68,8 @@ pub enum ObjectKind {
     HnswIndex = 5,
     /// Rebuildable full-text acceleration segment.
     FullTextIndex = 6,
+    /// Authoritative transactional AI inference job queue and idempotency index.
+    AiJobQueue = 7,
 }
 
 impl TryFrom<u16> for ObjectKind {
@@ -78,6 +83,7 @@ impl TryFrom<u16> for ObjectKind {
             4 => Ok(Self::VectorSegment),
             5 => Ok(Self::HnswIndex),
             6 => Ok(Self::FullTextIndex),
+            7 => Ok(Self::AiJobQueue),
             _ => Err(CatalogError::InvalidObjectKind(value)),
         }
     }

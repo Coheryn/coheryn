@@ -61,6 +61,21 @@ Coheryn is an open-source, embedded-first, AI-native database engine written in 
   observable full-text/HNSW fallback, and bounded authorization-required
   `SEARCH HYBRID` SQL with filter-aware structured/semantic-first planning and
   deterministic safety evidence in `EXPLAIN`.
+- Durable versioned model and prompt identities with SHA-256 binding,
+  provider-neutral schemas, embedding-space compatibility metadata, and
+  secret-reference-only provider configuration in catalog format 7.
+- Provider-neutral governed inference with process-local adapter attachment,
+  exact executed-model verification, explicit remote-egress authorization,
+  external secret resolution, cooperative cancellation, and enforced latency,
+  cost, input, and output budgets.
+- Durable AI-generated value control state binding exact source versions and
+  hashes, model/prompt/parameter identities, output validation, and generation
+  time, with enforced transitions, cycle rejection, and transitive dependency
+  invalidation in catalog format 8.
+- Transactionally durable asynchronous inference obligations whose source
+  writes, job rows, and idempotency keys commit or abort together, with bounded
+  retry schedules, expiring epoch-fenced leases, restart reclamation, and exact
+  dependency validation in catalog format 9.
 - Rust lifecycle API and `coheryn` administration CLI.
 - Physical integrity scanning and corruption tests.
 
@@ -125,6 +140,14 @@ println!("checkpoint LSN: {}", report.checkpoint_lsn.0);
 - [Full-text semantic contract](docs/architecture/full-text-v0.1.md)
 - [Native hybrid retrieval decision](docs/rfcs/0022-hybrid-retrieval.md)
 - [Hybrid retrieval contract](docs/architecture/hybrid-retrieval-v0.1.md)
+- [Model and provider identity decision](docs/rfcs/0014-model-objects-and-providers.md)
+- [Prompt identity decision](docs/rfcs/0015-prompt-objects.md)
+- [AI catalog identity format](docs/architecture/ai-catalog-v0.1.md)
+- [Governed inference contract](docs/architecture/ai-inference-v0.1.md)
+- [AI-generated value decision](docs/rfcs/0012-ai-value-model.md)
+- [AI-generated value metadata format](docs/architecture/ai-generated-values-v0.1.md)
+- [AI consistency decision](docs/rfcs/0013-ai-consistency.md)
+- [Durable AI job queue format](docs/architecture/ai-job-queue-v0.1.md)
 - [Contributing](CONTRIBUTING.md)
 - [Security policy](SECURITY.md)
 

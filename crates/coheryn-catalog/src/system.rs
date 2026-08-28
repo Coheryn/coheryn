@@ -1,9 +1,11 @@
 use super::{
-    publish_chain, read_snapshot, reclaim_pages, CatalogError, ColumnDescriptor, ColumnId,
-    ColumnStatisticsDescriptor, FullTextIndexDescriptor, FullTextIndexState, HnswIndexDescriptor,
-    HnswIndexState, IndexDescriptor, LogicalType, ObjectId, ObjectKind, OwnedObject,
-    ReclamationReport, SystemCatalogSnapshot, TableDescriptor, TableStatisticsDescriptor,
-    VectorSegmentDescriptor,
+    publish_chain, read_snapshot, reclaim_pages, AiCatalogObject, CatalogError, ColumnDescriptor,
+    ColumnId, ColumnStatisticsDescriptor, ContentHash, FullTextIndexDescriptor, FullTextIndexState,
+    GeneratedValueDescriptor, GeneratedValueSource, GeneratedValueState, GeneratedValueValidation,
+    HnswIndexDescriptor, HnswIndexState, IndexDescriptor, InferenceJobQueueDescriptor, LogicalType,
+    ModelDescriptor, ModelKind, ModelProviderDescriptor, ModelProviderKind, ObjectId, ObjectKind,
+    OwnedObject, PromptDescriptor, ReclamationReport, SystemCatalogSnapshot, TableDescriptor,
+    TableStatisticsDescriptor, VectorSegmentDescriptor,
 };
 use coheryn_buffer::BufferPool;
 use coheryn_page::PageId;
@@ -15,7 +17,10 @@ use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 
 const SYSTEM_MAGIC: u32 = u32::from_le_bytes(*b"COHS");
-const SYSTEM_VERSION: u16 = 6;
+const SYSTEM_VERSION: u16 = 9;
+const GENERATED_VALUE_SYSTEM_VERSION: u16 = 8;
+const AI_IDENTITY_SYSTEM_VERSION: u16 = 7;
+const FULL_TEXT_SYSTEM_VERSION: u16 = 6;
 const HNSW_SYSTEM_VERSION: u16 = 5;
 const VECTOR_SYSTEM_VERSION: u16 = 4;
 const STATISTICS_SYSTEM_VERSION: u16 = 3;
@@ -31,10 +36,11 @@ const COLUMN_STATISTICS_SIZE: usize = 32;
 const VECTOR_SEGMENT_HEADER_SIZE: usize = 80;
 const HNSW_INDEX_HEADER_SIZE: usize = 128;
 const FULL_TEXT_INDEX_HEADER_SIZE: usize = 80;
+const AI_OBJECT_HEADER_SIZE: usize = 128;
 const COLUMN_NULLABLE: u16 = 1;
 const INDEX_UNIQUE: u16 = 1;
 
-/// Durable version-6 relational, vector, HNSW, and full-text system catalog.
+/// Durable version-9 catalog including transactional inference queue roots.
 pub struct SystemCatalog<S: PageStore> {
     pool: Arc<BufferPool<S>>,
     root: PageId,
@@ -66,7 +72,7 @@ impl<S: PageStore> SystemCatalog<S> {
         })
     }
 
-    /// Opens and fully validates a version-2 through version-6 catalog.
+    /// Opens and fully validates a version-2 through version-9 catalog.
     ///
     /// # Errors
     ///
@@ -197,9 +203,34 @@ fn encode_system_version(
             "legacy catalogs cannot encode HNSW indexes",
         ));
     }
-    if version < SYSTEM_VERSION && !snapshot.full_text_indexes.is_empty() {
+    if version < FULL_TEXT_SYSTEM_VERSION && !snapshot.full_text_indexes.is_empty() {
         return Err(CatalogError::InvalidDescriptor(
             "legacy catalogs cannot encode full-text indexes",
+        ));
+    }
+    if version < AI_IDENTITY_SYSTEM_VERSION && !snapshot.ai_objects.is_empty() {
+        return Err(CatalogError::InvalidDescriptor(
+            "legacy catalogs cannot encode AI objects",
+        ));
+    }
+    if version < GENERATED_VALUE_SYSTEM_VERSION
+        && snapshot
+            .ai_objects
+            .iter()
+            .any(|object| matches!(object, AiCatalogObject::GeneratedValue(_)))
+    {
+        return Err(CatalogError::InvalidDescriptor(
+            "legacy AI catalogs cannot encode generated values",
+        ));
+    }
+    if version < SYSTEM_VERSION
+        && snapshot
+            .ai_objects
+            .iter()
+            .any(|object| matches!(object, AiCatalogObject::JobQueue(_)))
+    {
+        return Err(CatalogError::InvalidDescriptor(
+            "legacy AI catalogs cannot encode an inference job queue",
         ));
     }
     let mut output = vec![0; SYSTEM_HEADER_SIZE];
@@ -220,8 +251,11 @@ fn encode_system_version(
     if version >= HNSW_SYSTEM_VERSION {
         put_count(&mut output, 52, snapshot.hnsw_indexes.len())?;
     }
-    if version >= SYSTEM_VERSION {
+    if version >= FULL_TEXT_SYSTEM_VERSION {
         put_count(&mut output, 56, snapshot.full_text_indexes.len())?;
+    }
+    if version >= AI_IDENTITY_SYSTEM_VERSION {
+        put_count(&mut output, 60, snapshot.ai_objects.len())?;
     }
     encode_objects(&mut output, &snapshot.objects)?;
     encode_tables(&mut output, &snapshot.tables, version)?;
@@ -235,8 +269,11 @@ fn encode_system_version(
     if version >= HNSW_SYSTEM_VERSION {
         encode_hnsw_indexes(&mut output, &snapshot.hnsw_indexes)?;
     }
-    if version >= SYSTEM_VERSION {
+    if version >= FULL_TEXT_SYSTEM_VERSION {
         encode_full_text_indexes(&mut output, &snapshot.full_text_indexes)?;
+    }
+    if version >= AI_IDENTITY_SYSTEM_VERSION {
+        encode_ai_objects(&mut output, &snapshot.ai_objects, version)?;
     }
     Ok(output)
 }
@@ -258,6 +295,158 @@ fn encode_full_text_indexes(
         put_u64(output, start + 48, index.applied_commit_sequence);
     }
     Ok(())
+}
+
+fn encode_ai_objects(
+    output: &mut Vec<u8>,
+    objects: &[AiCatalogObject],
+    version: u16,
+) -> Result<(), CatalogError> {
+    for object in objects {
+        let start = extend_zeroed(output, AI_OBJECT_HEADER_SIZE)?;
+        put_u64(output, start, object.object_id().get());
+        match object {
+            AiCatalogObject::Provider(provider) => {
+                output[start + 8] = 1;
+                output[start + 9] = provider.kind as u8;
+                let flags = u16::from(provider.endpoint.is_some())
+                    | (u16::from(provider.secret_reference.is_some()) << 1);
+                put_u16(output, start + 10, flags);
+                put_count(output, start + 12, provider.name.len())?;
+                put_count(
+                    output,
+                    start + 16,
+                    provider.endpoint.as_ref().map_or(0, String::len),
+                )?;
+                put_count(
+                    output,
+                    start + 20,
+                    provider.secret_reference.as_ref().map_or(0, String::len),
+                )?;
+                append_string(output, &provider.name);
+                append_optional_string(output, provider.endpoint.as_deref());
+                append_optional_string(output, provider.secret_reference.as_deref());
+            }
+            AiCatalogObject::Model(model) => {
+                output[start + 8] = 2;
+                output[start + 9] = model.kind as u8;
+                put_u16(
+                    output,
+                    start + 10,
+                    u16::from(model.license_identifier.is_some()),
+                );
+                put_count(output, start + 12, model.name.len())?;
+                put_count(output, start + 16, model.version.len())?;
+                put_count(output, start + 20, model.location.len())?;
+                put_count(output, start + 24, model.input_schema.len())?;
+                put_count(output, start + 28, model.output_schema.len())?;
+                put_count(
+                    output,
+                    start + 32,
+                    model.license_identifier.as_ref().map_or(0, String::len),
+                )?;
+                put_u32(output, start + 36, model.embedding_dimensions.unwrap_or(0));
+                put_u64(output, start + 40, model.provider_id.get());
+                output[start + 48..start + 80].copy_from_slice(&model.artifact_hash.bytes());
+                if let Some(space_id) = model.vector_space_id {
+                    output[start + 80..start + 112].copy_from_slice(&space_id.bytes());
+                }
+                append_string(output, &model.name);
+                append_string(output, &model.version);
+                append_string(output, &model.location);
+                append_string(output, &model.input_schema);
+                append_string(output, &model.output_schema);
+                append_optional_string(output, model.license_identifier.as_deref());
+            }
+            AiCatalogObject::Prompt(prompt) => {
+                output[start + 8] = 3;
+                put_count(output, start + 12, prompt.name.len())?;
+                put_count(output, start + 16, prompt.version.len())?;
+                put_count(output, start + 20, prompt.content.len())?;
+                put_count(output, start + 24, prompt.expected_output_schema.len())?;
+                put_count(output, start + 28, prompt.input_variables.len())?;
+                output[start + 48..start + 80].copy_from_slice(&prompt.content_hash.bytes());
+                append_string(output, &prompt.name);
+                append_string(output, &prompt.version);
+                append_string(output, &prompt.content);
+                append_string(output, &prompt.expected_output_schema);
+                for variable in &prompt.input_variables {
+                    output.extend_from_slice(
+                        &u16::try_from(variable.len())
+                            .map_err(|_| CatalogError::CatalogTooLarge)?
+                            .to_le_bytes(),
+                    );
+                    append_string(output, variable);
+                }
+            }
+            AiCatalogObject::GeneratedValue(value) => {
+                encode_generated_value(output, start, value, version)?;
+            }
+            AiCatalogObject::JobQueue(queue) => {
+                if version < SYSTEM_VERSION {
+                    return Err(CatalogError::InvalidDescriptor(
+                        "legacy AI catalogs cannot encode an inference job queue",
+                    ));
+                }
+                output[start + 8] = 5;
+                put_u64(output, start + 16, queue.storage_id.get());
+                put_u64(output, start + 24, queue.heap_root.0);
+                put_u64(output, start + 32, queue.idempotency_index_root.0);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn encode_generated_value(
+    output: &mut Vec<u8>,
+    start: usize,
+    value: &GeneratedValueDescriptor,
+    version: u16,
+) -> Result<(), CatalogError> {
+    if version < GENERATED_VALUE_SYSTEM_VERSION {
+        return Err(CatalogError::InvalidDescriptor(
+            "legacy AI catalogs cannot encode generated values",
+        ));
+    }
+    output[start + 8] = 4;
+    output[start + 9] = value.state as u8;
+    output[start + 10] = value.validation as u8;
+    output[start + 11] =
+        u8::from(value.prompt_id.is_some()) | (u8::from(value.value_hash.is_some()) << 1);
+    put_count(output, start + 12, value.sources.len())?;
+    put_u64(output, start + 16, value.output_table_id.get());
+    put_u64(output, start + 24, value.output_row_id);
+    put_u64(output, start + 32, value.output_column_id.get());
+    put_u64(output, start + 40, value.model_id.get());
+    put_u64(output, start + 48, value.prompt_id.map_or(0, ObjectId::get));
+    put_u64(
+        output,
+        start + 56,
+        value.generated_at_unix_micros.unwrap_or(0),
+    );
+    if let Some(value_hash) = value.value_hash {
+        output[start + 64..start + 96].copy_from_slice(&value_hash.bytes());
+    }
+    output[start + 96..start + 128].copy_from_slice(&value.parameters_hash.bytes());
+    for source in &value.sources {
+        output.extend_from_slice(&source.table_id.get().to_le_bytes());
+        output.extend_from_slice(&source.row_id.to_le_bytes());
+        output.extend_from_slice(&source.column_id.get().to_le_bytes());
+        output.extend_from_slice(&source.source_version.to_le_bytes());
+        output.extend_from_slice(&source.source_hash.bytes());
+    }
+    Ok(())
+}
+
+fn append_string(output: &mut Vec<u8>, value: &str) {
+    output.extend_from_slice(value.as_bytes());
+}
+
+fn append_optional_string(output: &mut Vec<u8>, value: Option<&str>) {
+    if let Some(value) = value {
+        append_string(output, value);
+    }
 }
 
 fn encode_hnsw_indexes(
@@ -423,6 +612,9 @@ fn decode_system(bytes: &[u8]) -> Result<SystemCatalogSnapshot, CatalogError> {
                 | STATISTICS_SYSTEM_VERSION
                 | VECTOR_SYSTEM_VERSION
                 | HNSW_SYSTEM_VERSION
+                | FULL_TEXT_SYSTEM_VERSION
+                | AI_IDENTITY_SYSTEM_VERSION
+                | GENERATED_VALUE_SYSTEM_VERSION
                 | SYSTEM_VERSION
         )
         || header[6..8].iter().any(|byte| *byte != 0)
@@ -430,7 +622,7 @@ fn decode_system(bytes: &[u8]) -> Result<SystemCatalogSnapshot, CatalogError> {
         || (version == STATISTICS_SYSTEM_VERSION && header[48..].iter().any(|byte| *byte != 0))
         || (version == VECTOR_SYSTEM_VERSION && header[52..].iter().any(|byte| *byte != 0))
         || (version == HNSW_SYSTEM_VERSION && header[56..].iter().any(|byte| *byte != 0))
-        || (version == SYSTEM_VERSION && header[60..].iter().any(|byte| *byte != 0))
+        || (version == FULL_TEXT_SYSTEM_VERSION && header[60..].iter().any(|byte| *byte != 0))
     {
         return Err(CatalogError::InvalidHeader);
     }
@@ -452,8 +644,13 @@ fn decode_system(bytes: &[u8]) -> Result<SystemCatalogSnapshot, CatalogError> {
     } else {
         0
     };
-    let full_text_index_count = if version >= SYSTEM_VERSION {
+    let full_text_index_count = if version >= FULL_TEXT_SYSTEM_VERSION {
         read_count(header, 56)?
+    } else {
+        0
+    };
+    let ai_object_count = if version >= AI_IDENTITY_SYSTEM_VERSION {
+        read_count(header, 60)?
     } else {
         0
     };
@@ -464,6 +661,7 @@ fn decode_system(bytes: &[u8]) -> Result<SystemCatalogSnapshot, CatalogError> {
     let vector_segments = decode_vector_segments(&mut input, vector_segment_count)?;
     let hnsw_indexes = decode_hnsw_indexes(&mut input, hnsw_index_count)?;
     let full_text_indexes = decode_full_text_indexes(&mut input, full_text_index_count)?;
+    let ai_objects = decode_ai_objects(&mut input, ai_object_count, version)?;
     if !input.is_empty() {
         return Err(CatalogError::InvalidLength);
     }
@@ -478,7 +676,224 @@ fn decode_system(bytes: &[u8]) -> Result<SystemCatalogSnapshot, CatalogError> {
         vector_segments,
         hnsw_indexes,
         full_text_indexes,
+        ai_objects,
     })
+}
+
+fn decode_ai_objects(
+    input: &mut Decoder<'_>,
+    count: usize,
+    version: u16,
+) -> Result<Vec<AiCatalogObject>, CatalogError> {
+    let mut objects = Vec::with_capacity(count);
+    for _ in 0..count {
+        let header = input.take(AI_OBJECT_HEADER_SIZE)?;
+        let object_id = ObjectId::new(read_u64(header, 0)).ok_or(CatalogError::ReservedObjectId)?;
+        objects.push(match header[8] {
+            1 => decode_provider(input, header, object_id)?,
+            2 => decode_model(input, header, object_id)?,
+            3 => decode_prompt(input, header, object_id)?,
+            4 if version >= GENERATED_VALUE_SYSTEM_VERSION => {
+                decode_generated_value(input, header, object_id)?
+            }
+            5 if version >= SYSTEM_VERSION => decode_job_queue(header, object_id)?,
+            _ => return Err(CatalogError::InvalidDescriptor("invalid AI object kind")),
+        });
+    }
+    Ok(objects)
+}
+
+fn decode_job_queue(header: &[u8], object_id: ObjectId) -> Result<AiCatalogObject, CatalogError> {
+    if header[9..16].iter().any(|byte| *byte != 0) || header[40..].iter().any(|byte| *byte != 0) {
+        return Err(CatalogError::InvalidReservedBytes);
+    }
+    Ok(AiCatalogObject::JobQueue(InferenceJobQueueDescriptor {
+        object_id,
+        storage_id: ObjectId::new(read_u64(header, 16)).ok_or(CatalogError::ReservedObjectId)?,
+        heap_root: PageId(read_u64(header, 24)),
+        idempotency_index_root: PageId(read_u64(header, 32)),
+    }))
+}
+
+fn decode_generated_value(
+    input: &mut Decoder<'_>,
+    header: &[u8],
+    object_id: ObjectId,
+) -> Result<AiCatalogObject, CatalogError> {
+    let flags = header[11];
+    if flags & !3 != 0 {
+        return Err(CatalogError::InvalidReservedBytes);
+    }
+    let prompt_value = read_u64(header, 48);
+    let prompt_id = if flags & 1 == 0 {
+        if prompt_value != 0 {
+            return Err(CatalogError::InvalidReservedBytes);
+        }
+        None
+    } else {
+        Some(ObjectId::new(prompt_value).ok_or(CatalogError::ReservedObjectId)?)
+    };
+    let value_bytes: [u8; 32] = header[64..96].try_into().expect("fixed hash slice");
+    let value_hash = if flags & 2 == 0 {
+        require_zero(&value_bytes)?;
+        None
+    } else {
+        Some(
+            ContentHash::new(value_bytes)
+                .ok_or(CatalogError::InvalidDescriptor("zero generated-value hash"))?,
+        )
+    };
+    let generated_value = read_u64(header, 56);
+    let generated_at_unix_micros = if flags & 2 == 0 {
+        if generated_value != 0 {
+            return Err(CatalogError::InvalidReservedBytes);
+        }
+        None
+    } else {
+        Some(generated_value)
+    };
+    let source_count = read_count(header, 12)?;
+    let mut sources = Vec::with_capacity(source_count);
+    for _ in 0..source_count {
+        let source = input.take(64)?;
+        sources.push(GeneratedValueSource {
+            table_id: ObjectId::new(read_u64(source, 0)).ok_or(CatalogError::ReservedObjectId)?,
+            row_id: read_u64(source, 8),
+            column_id: ColumnId::new(read_u64(source, 16)).ok_or(CatalogError::ReservedColumnId)?,
+            source_version: read_u64(source, 24),
+            source_hash: ContentHash::new(source[32..64].try_into().expect("fixed hash slice"))
+                .ok_or(CatalogError::InvalidDescriptor(
+                    "zero generated source hash",
+                ))?,
+        });
+    }
+    Ok(AiCatalogObject::GeneratedValue(GeneratedValueDescriptor {
+        object_id,
+        output_table_id: ObjectId::new(read_u64(header, 16))
+            .ok_or(CatalogError::ReservedObjectId)?,
+        output_row_id: read_u64(header, 24),
+        output_column_id: ColumnId::new(read_u64(header, 32))
+            .ok_or(CatalogError::ReservedColumnId)?,
+        sources,
+        model_id: ObjectId::new(read_u64(header, 40)).ok_or(CatalogError::ReservedObjectId)?,
+        prompt_id,
+        parameters_hash: ContentHash::new(header[96..128].try_into().expect("fixed hash slice"))
+            .ok_or(CatalogError::InvalidDescriptor(
+                "zero generated parameters hash",
+            ))?,
+        state: GeneratedValueState::try_from(header[9])?,
+        validation: GeneratedValueValidation::try_from(header[10])?,
+        value_hash,
+        generated_at_unix_micros,
+    }))
+}
+
+fn decode_provider(
+    input: &mut Decoder<'_>,
+    header: &[u8],
+    object_id: ObjectId,
+) -> Result<AiCatalogObject, CatalogError> {
+    let flags = read_u16(header, 10);
+    if flags & !3 != 0 || header[24..].iter().any(|byte| *byte != 0) {
+        return Err(CatalogError::InvalidReservedBytes);
+    }
+    let name = input.take_string(read_count(header, 12)?)?;
+    let endpoint = decode_optional_string(input, read_count(header, 16)?, flags & 1 != 0)?;
+    let secret_reference = decode_optional_string(input, read_count(header, 20)?, flags & 2 != 0)?;
+    Ok(AiCatalogObject::Provider(ModelProviderDescriptor {
+        object_id,
+        name,
+        kind: ModelProviderKind::try_from(header[9])?,
+        endpoint,
+        secret_reference,
+    }))
+}
+
+fn decode_model(
+    input: &mut Decoder<'_>,
+    header: &[u8],
+    object_id: ObjectId,
+) -> Result<AiCatalogObject, CatalogError> {
+    let flags = read_u16(header, 10);
+    if flags & !1 != 0 || header[112..].iter().any(|byte| *byte != 0) {
+        return Err(CatalogError::InvalidReservedBytes);
+    }
+    let dimensions = read_u32(header, 36);
+    let provider_id = ObjectId::new(read_u64(header, 40)).ok_or(CatalogError::ReservedObjectId)?;
+    let artifact_hash = ContentHash::new(header[48..80].try_into().expect("fixed hash slice"))
+        .ok_or(CatalogError::InvalidDescriptor("zero model artifact hash"))?;
+    let space_bytes: [u8; 32] = header[80..112].try_into().expect("fixed space slice");
+    let vector_space_id = if dimensions == 0 {
+        require_zero(&space_bytes)?;
+        None
+    } else {
+        Some(
+            coheryn_vector::VectorSpaceId::new(space_bytes)
+                .ok_or(CatalogError::InvalidDescriptor("zero model vector space"))?,
+        )
+    };
+    Ok(AiCatalogObject::Model(ModelDescriptor {
+        object_id,
+        name: input.take_string(read_count(header, 12)?)?,
+        kind: ModelKind::try_from(header[9])?,
+        version: input.take_string(read_count(header, 16)?)?,
+        artifact_hash,
+        provider_id,
+        location: input.take_string(read_count(header, 20)?)?,
+        input_schema: input.take_string(read_count(header, 24)?)?,
+        output_schema: input.take_string(read_count(header, 28)?)?,
+        embedding_dimensions: (dimensions != 0).then_some(dimensions),
+        vector_space_id,
+        license_identifier: decode_optional_string(input, read_count(header, 32)?, flags & 1 != 0)?,
+    }))
+}
+
+fn decode_prompt(
+    input: &mut Decoder<'_>,
+    header: &[u8],
+    object_id: ObjectId,
+) -> Result<AiCatalogObject, CatalogError> {
+    if header[9..12].iter().any(|byte| *byte != 0)
+        || header[32..48].iter().any(|byte| *byte != 0)
+        || header[80..].iter().any(|byte| *byte != 0)
+    {
+        return Err(CatalogError::InvalidReservedBytes);
+    }
+    let name = input.take_string(read_count(header, 12)?)?;
+    let version = input.take_string(read_count(header, 16)?)?;
+    let content = input.take_string(read_count(header, 20)?)?;
+    let expected_output_schema = input.take_string(read_count(header, 24)?)?;
+    let variable_count = read_count(header, 28)?;
+    let content_hash = ContentHash::new(header[48..80].try_into().expect("fixed hash slice"))
+        .ok_or(CatalogError::InvalidDescriptor("zero prompt content hash"))?;
+    let mut input_variables = Vec::with_capacity(variable_count);
+    for _ in 0..variable_count {
+        let length = usize::from(read_u16(input.take(2)?, 0));
+        input_variables.push(input.take_string(length)?);
+    }
+    Ok(AiCatalogObject::Prompt(PromptDescriptor {
+        object_id,
+        name,
+        version,
+        content,
+        content_hash,
+        input_variables,
+        expected_output_schema,
+    }))
+}
+
+fn decode_optional_string(
+    input: &mut Decoder<'_>,
+    length: usize,
+    present: bool,
+) -> Result<Option<String>, CatalogError> {
+    if present {
+        Ok(Some(input.take_string(length)?))
+    } else if length == 0 {
+        Ok(None)
+    } else {
+        Err(CatalogError::InvalidReservedBytes)
+    }
 }
 
 fn decode_full_text_indexes(
@@ -842,6 +1257,11 @@ impl<'a> Decoder<'a> {
         String::from_utf8(bytes.to_vec()).map_err(|_| CatalogError::InvalidName)
     }
 
+    fn take_string(&mut self, length: usize) -> Result<String, CatalogError> {
+        let bytes = self.take(length)?;
+        String::from_utf8(bytes.to_vec()).map_err(|_| CatalogError::InvalidName)
+    }
+
     fn is_empty(&self) -> bool {
         self.cursor == self.bytes.len()
     }
@@ -960,6 +1380,7 @@ mod tests {
             vector_segments: Vec::new(),
             hnsw_indexes: Vec::new(),
             full_text_indexes: Vec::new(),
+            ai_objects: Vec::new(),
         }
     }
 
@@ -1014,7 +1435,6 @@ mod tests {
         });
         let encoded = encode_system(&expected).unwrap();
         assert_eq!(decode_system(&encoded).unwrap(), expected);
-
         let previous = snapshot(PageId(20), PageId(21), 1);
         for version in [RELATIONAL_SYSTEM_VERSION, STATISTICS_SYSTEM_VERSION] {
             let encoded = encode_system_version(&previous, version).unwrap();
@@ -1100,7 +1520,7 @@ mod tests {
     }
 
     #[test]
-    fn full_text_metadata_round_trips_only_in_version_six() {
+    fn full_text_metadata_round_trips_from_version_six() {
         let mut expected = snapshot(PageId(20), PageId(21), 1);
         let index_id = ObjectId::new(2).unwrap();
         expected.next_object_id = 3;
@@ -1123,9 +1543,193 @@ mod tests {
         });
         let encoded = encode_system(&expected).unwrap();
         assert_eq!(decode_system(&encoded).unwrap(), expected);
+        let encoded_v8 = encode_system_version(&expected, GENERATED_VALUE_SYSTEM_VERSION).unwrap();
+        assert_eq!(decode_system(&encoded_v8).unwrap(), expected);
         assert!(matches!(
             encode_system_version(&expected, HNSW_SYSTEM_VERSION),
             Err(CatalogError::InvalidDescriptor(_))
+        ));
+    }
+
+    #[test]
+    fn ai_identity_metadata_round_trips_from_version_seven() {
+        let mut expected = snapshot(PageId(20), PageId(21), 1);
+        expected.next_object_id = 5;
+        let provider_id = ObjectId::new(2).unwrap();
+        expected
+            .ai_objects
+            .push(AiCatalogObject::Provider(ModelProviderDescriptor {
+                object_id: provider_id,
+                name: "local_onnx".into(),
+                kind: ModelProviderKind::Onnx,
+                endpoint: Some("file://models".into()),
+                secret_reference: None,
+            }));
+        expected
+            .ai_objects
+            .push(AiCatalogObject::Model(ModelDescriptor {
+                object_id: ObjectId::new(3).unwrap(),
+                name: "embedder".into(),
+                kind: ModelKind::Embedding,
+                version: "2.1".into(),
+                artifact_hash: ContentHash::sha256(b"model artifact"),
+                provider_id,
+                location: "file://models/embedder.onnx".into(),
+                input_schema: "TEXT".into(),
+                output_schema: "VECTOR<F32,384>".into(),
+                embedding_dimensions: Some(384),
+                vector_space_id: Some(coheryn_vector::VectorSpaceId::new([7; 32]).unwrap()),
+                license_identifier: Some("Apache-2.0".into()),
+            }));
+        let content = "Summarize {{history}}".to_owned();
+        expected
+            .ai_objects
+            .push(AiCatalogObject::Prompt(PromptDescriptor {
+                object_id: ObjectId::new(4).unwrap(),
+                name: "summary".into(),
+                version: "4".into(),
+                content_hash: ContentHash::sha256(content.as_bytes()),
+                content,
+                input_variables: vec!["history".into()],
+                expected_output_schema: "TEXT".into(),
+            }));
+        expected.validate().unwrap();
+        let encoded = encode_system(&expected).unwrap();
+        assert_eq!(decode_system(&encoded).unwrap(), expected);
+        let encoded_v7 = encode_system_version(&expected, AI_IDENTITY_SYSTEM_VERSION).unwrap();
+        assert_eq!(decode_system(&encoded_v7).unwrap(), expected);
+        let mut prefix = expected.clone();
+        prefix.ai_objects.clear();
+        let ai_offset = encode_system(&prefix).unwrap().len();
+        let mut corrupt = encoded.clone();
+        corrupt[ai_offset + 120] = 1;
+        assert!(matches!(
+            decode_system(&corrupt),
+            Err(CatalogError::InvalidReservedBytes)
+        ));
+        assert!(matches!(
+            encode_system_version(&expected, FULL_TEXT_SYSTEM_VERSION),
+            Err(CatalogError::InvalidDescriptor(_))
+        ));
+    }
+
+    #[test]
+    fn generated_value_metadata_round_trips_only_in_version_eight() {
+        let mut expected = snapshot(PageId(20), PageId(21), 2);
+        let provider_id = ObjectId::new(2).unwrap();
+        let model_id = ObjectId::new(3).unwrap();
+        let prompt_id = ObjectId::new(4).unwrap();
+        expected.next_object_id = 6;
+        expected.ai_objects.extend([
+            AiCatalogObject::Provider(ModelProviderDescriptor {
+                object_id: provider_id,
+                name: "local".into(),
+                kind: ModelProviderKind::Onnx,
+                endpoint: None,
+                secret_reference: None,
+            }),
+            AiCatalogObject::Model(ModelDescriptor {
+                object_id: model_id,
+                name: "summarizer".into(),
+                kind: ModelKind::Generative,
+                version: "1".into(),
+                artifact_hash: ContentHash::sha256(b"summarizer-v1"),
+                provider_id,
+                location: "summarizer.onnx".into(),
+                input_schema: "TEXT".into(),
+                output_schema: "TEXT".into(),
+                embedding_dimensions: None,
+                vector_space_id: None,
+                license_identifier: None,
+            }),
+            AiCatalogObject::Prompt(PromptDescriptor {
+                object_id: prompt_id,
+                name: "summary".into(),
+                version: "3".into(),
+                content: "Summarize {{body}}".into(),
+                content_hash: ContentHash::sha256(b"Summarize {{body}}"),
+                input_variables: vec!["body".into()],
+                expected_output_schema: "TEXT".into(),
+            }),
+            AiCatalogObject::GeneratedValue(GeneratedValueDescriptor {
+                object_id: ObjectId::new(5).unwrap(),
+                output_table_id: ObjectId::new(1).unwrap(),
+                output_row_id: 9,
+                output_column_id: ColumnId::new(2).unwrap(),
+                sources: vec![GeneratedValueSource {
+                    table_id: ObjectId::new(1).unwrap(),
+                    row_id: 9,
+                    column_id: ColumnId::new(1).unwrap(),
+                    source_version: 7,
+                    source_hash: ContentHash::sha256(b"source-v7"),
+                }],
+                model_id,
+                prompt_id: Some(prompt_id),
+                parameters_hash: ContentHash::sha256(b"temperature=0"),
+                state: GeneratedValueState::Current,
+                validation: GeneratedValueValidation::Valid,
+                value_hash: Some(ContentHash::sha256(b"summary")),
+                generated_at_unix_micros: Some(1_725_000_000_000_000),
+            }),
+        ]);
+        expected.validate().unwrap();
+        let encoded = encode_system(&expected).unwrap();
+        assert_eq!(decode_system(&encoded).unwrap(), expected);
+        assert!(matches!(
+            encode_system_version(&expected, AI_IDENTITY_SYSTEM_VERSION),
+            Err(CatalogError::InvalidDescriptor(
+                "legacy AI catalogs cannot encode generated values"
+            ))
+        ));
+
+        let mut prefix = expected.clone();
+        prefix.ai_objects.pop();
+        let generated_offset = encode_system(&prefix).unwrap().len();
+        let mut corrupt = encoded;
+        corrupt[generated_offset + 11] = 4;
+        assert!(matches!(
+            decode_system(&corrupt),
+            Err(CatalogError::InvalidReservedBytes)
+        ));
+    }
+
+    #[test]
+    fn inference_job_queue_roots_round_trip_only_in_version_nine() {
+        let mut expected = snapshot(PageId(20), PageId(21), 1);
+        let queue_id = ObjectId::new(2).unwrap();
+        let storage_id = ObjectId::new(3).unwrap();
+        expected.next_object_id = 4;
+        expected.objects.push(OwnedObject {
+            object_id: storage_id,
+            kind: ObjectKind::AiJobQueue,
+            root: PageId(30),
+            pages: vec![PageId(30), PageId(31)],
+        });
+        expected
+            .ai_objects
+            .push(AiCatalogObject::JobQueue(InferenceJobQueueDescriptor {
+                object_id: queue_id,
+                storage_id,
+                heap_root: PageId(30),
+                idempotency_index_root: PageId(31),
+            }));
+        expected.validate().unwrap();
+        let encoded = encode_system(&expected).unwrap();
+        assert_eq!(decode_system(&encoded).unwrap(), expected);
+        assert!(matches!(
+            encode_system_version(&expected, GENERATED_VALUE_SYSTEM_VERSION),
+            Err(CatalogError::InvalidDescriptor(
+                "legacy AI catalogs cannot encode an inference job queue"
+            ))
+        ));
+        let mut corrupt = encoded;
+        let mut prefix = expected.clone();
+        prefix.ai_objects.clear();
+        let queue_offset = encode_system(&prefix).unwrap().len();
+        corrupt[queue_offset + 40] = 1;
+        assert!(matches!(
+            decode_system(&corrupt),
+            Err(CatalogError::InvalidReservedBytes)
         ));
     }
 }
