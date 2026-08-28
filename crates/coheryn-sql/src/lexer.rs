@@ -140,6 +140,10 @@ pub enum Keyword {
     Integrity,
     /// `CHECK`.
     Check,
+    /// `SEARCH`.
+    Search,
+    /// `HYBRID`.
+    Hybrid,
 }
 
 /// Positional SQL parameter marker.
@@ -588,6 +592,8 @@ fn keyword(authored: &str) -> Option<Keyword> {
         "REINDEX" => Some(Keyword::Reindex),
         "INTEGRITY" => Some(Keyword::Integrity),
         "CHECK" => Some(Keyword::Check),
+        "SEARCH" => Some(Keyword::Search),
+        "HYBRID" => Some(Keyword::Hybrid),
         _ => None,
     }
 }

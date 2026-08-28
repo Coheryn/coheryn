@@ -41,6 +41,26 @@ Coheryn is an open-source, embedded-first, AI-native database engine written in 
 - Governed checkpoint, bounded vacuum, durable ANALYZE statistics, atomic REINDEX, and deep integrity checking.
 - Typed SQL administration statements with autocommit enforcement and stale-index identity protection.
 - Deterministic `EXPLAIN` physical-plan diagnostics and transactional `EXPLAIN ANALYZE` measurements.
+- RFC-governed canonical F32/F16/I8 vector records, authoritative flat search,
+  exact NEON/SSE2 dispatch with scalar fallback, deterministic top-K selection,
+  packed immutable generations, snapshot-safe compaction, and compact heap
+  references.
+- Cataloged immutable HNSW graphs with deterministic multilayer construction,
+  bounded `ef_search` traversal, exact source-generation binding, copy-on-write
+  rebuild/removal, corruption quarantine, and observable exact fallback.
+- Typed bounded CandidateSets with deterministic algebra, explicit score
+  channels, borrowing batches, authorization typestate, and security-first
+  filtered exact/HNSW selection, plus authorization-certified SQL filters with
+  auditable cost evidence and equivalent direct/bounded-batch execution.
+- Native versioned Unicode tokenization, field-qualified positional postings,
+  phrase/prefix search, and authorization-scoped BM25 CandidateSet production,
+  with checksummed immutable persistence, catalog/source binding, atomic rebuild,
+  reopen validation, corruption quarantine, and authoritative text fallback.
+- Authorization-first native hybrid text/vector retrieval with normalized
+  weighted reciprocal-rank fusion, stable row ties, retained producer evidence,
+  observable full-text/HNSW fallback, and bounded authorization-required
+  `SEARCH HYBRID` SQL with filter-aware structured/semantic-first planning and
+  deterministic safety evidence in `EXPLAIN`.
 - Rust lifecycle API and `coheryn` administration CLI.
 - Physical integrity scanning and corruption tests.
 
@@ -95,6 +115,16 @@ println!("checkpoint LSN: {}", report.checkpoint_lsn.0);
 - [Governed administration lifecycle](docs/architecture/administration-lifecycle-v0.1.md)
 - [EXPLAIN diagnostics contract](docs/architecture/explain-diagnostics-v0.1.md)
 - [Core and AI-native type-system decision](docs/rfcs/0007-core-type-system.md)
+- [Authoritative vector-storage decision](docs/rfcs/0008-vector-storage.md)
+- [Vector storage format](docs/architecture/vector-storage-v0.1.md)
+- [Native HNSW decision](docs/rfcs/0009-hnsw.md)
+- [HNSW graph format](docs/architecture/hnsw-format-v0.1.md)
+- [CandidateSet decision](docs/rfcs/0011-candidate-set.md)
+- [CandidateSet contract](docs/architecture/candidate-set-v0.1.md)
+- [Native full-text decision](docs/rfcs/0021-full-text-search.md)
+- [Full-text semantic contract](docs/architecture/full-text-v0.1.md)
+- [Native hybrid retrieval decision](docs/rfcs/0022-hybrid-retrieval.md)
+- [Hybrid retrieval contract](docs/architecture/hybrid-retrieval-v0.1.md)
 - [Contributing](CONTRIBUTING.md)
 - [Security policy](SECURITY.md)
 

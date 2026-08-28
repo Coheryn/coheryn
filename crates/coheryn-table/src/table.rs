@@ -283,6 +283,42 @@ impl<S: PageStore> TransactionalHeap<S> {
         Ok(rows)
     }
 
+    /// Visits every retained physical tuple version without applying visibility.
+    ///
+    /// This conservative maintenance boundary includes current, historical,
+    /// aborted, and not-yet-vacuumed deleted versions. It is intended for
+    /// dependent-object retention proofs such as vector-generation compaction,
+    /// where over-retention is safe and omitting a physical reference is not.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransactionalHeapError`] for poisoned synchronization, wrong
+    /// page types, malformed heap pages, or row decoding failures.
+    pub fn visit_physical_records(
+        &self,
+        mut visitor: impl FnMut(&RowRecord),
+    ) -> Result<usize, TransactionalHeapError> {
+        let _writer = self.lock_writer()?;
+        let pages = self.read_pages()?.clone();
+        let mut visited = 0_usize;
+        for page_id in pages {
+            let guard = self.pool.pin(page_id)?;
+            let read = guard.read()?;
+            if read.header()?.page_type != PageType::Heap {
+                return Err(TransactionalHeapError::WrongPageType(page_id));
+            }
+            let heap = HeapPage::from_bytes(read.payload()?.to_vec())?;
+            for slot_id in heap.live_slots() {
+                let record = decode_row(heap.tuple(slot_id)?)?;
+                visitor(&record);
+                visited = visited
+                    .checked_add(1)
+                    .ok_or(TransactionalHeapError::PhysicalRecordCountOverflow)?;
+            }
+        }
+        Ok(visited)
+    }
+
     /// Scans a bounded page of rows strictly after `after` in logical row-ID order.
     ///
     /// # Errors
@@ -708,6 +744,8 @@ pub enum TransactionalHeapError {
     VisibilityMismatch(RowId),
     /// Logical row identity space is exhausted.
     RowIdExhausted,
+    /// A conservative physical-record maintenance count exceeded host bounds.
+    PhysicalRecordCountOverflow,
     /// Physical page cannot hold the fixed heap payload.
     InvalidPageSize,
     /// Existing and replacement heap payload lengths differ.
@@ -737,6 +775,9 @@ impl fmt::Display for TransactionalHeapError {
                 )
             }
             Self::RowIdExhausted => write!(formatter, "logical row ID space exhausted"),
+            Self::PhysicalRecordCountOverflow => {
+                write!(formatter, "physical heap record count overflow")
+            }
             Self::InvalidPageSize => write!(formatter, "invalid heap physical page size"),
             Self::NonCanonicalHeapPage(page) => {
                 write!(formatter, "heap page {} has a noncanonical payload", page.0)

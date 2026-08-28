@@ -19,9 +19,9 @@ mod statistics;
 pub use ast::{
     Assignment, BinaryOperator, ColumnDefinition, CreateIndexStatement, CreateTableStatement,
     DeleteStatement, DropIndexStatement, DropTableStatement, ExplainStatement, Expression,
-    ExpressionKind, InsertStatement, JoinClause, JoinKind, Literal, NullOrdering, OrderByItem,
-    ReindexStatement, SelectItem, SelectStatement, SortDirection, Statement, StatementKind,
-    TableReference, UnaryOperator, UpdateStatement,
+    ExpressionKind, HybridSearchClause, InsertStatement, JoinClause, JoinKind, Literal,
+    NullOrdering, OrderByItem, ReindexStatement, SelectItem, SelectStatement, SortDirection,
+    Statement, StatementKind, TableReference, UnaryOperator, UpdateStatement,
 };
 pub use batch::{
     execute_batch, execute_physical_batch, BatchResult, ColumnVector, ExecutionBudget, RecordBatch,
@@ -29,9 +29,9 @@ pub use batch::{
 pub use binder::{
     bind, scalar_function_metadata, AggregateFunction, BoundAssignment, BoundColumnDefinition,
     BoundCreateIndex, BoundCreateTable, BoundDelete, BoundDropIndex, BoundDropTable, BoundExplain,
-    BoundExpression, BoundExpressionKind, BoundInsert, BoundJoin, BoundOrderKey, BoundReindex,
-    BoundSelect, BoundStatement, BoundStatementKind, BoundTargetColumn, BoundType, BoundUpdate,
-    FunctionVolatility, ScalarFunction, ScalarFunctionMetadata, SchemaDependency,
+    BoundExpression, BoundExpressionKind, BoundHybridSearch, BoundInsert, BoundJoin, BoundOrderKey,
+    BoundReindex, BoundSelect, BoundStatement, BoundStatementKind, BoundTargetColumn, BoundType,
+    BoundUpdate, FunctionVolatility, ScalarFunction, ScalarFunctionMetadata, SchemaDependency,
 };
 pub use diagnostic::{Diagnostic, SqlStage};
 pub use executor::{
@@ -46,8 +46,10 @@ pub use normalize::{normalize, NormalizationReport, NormalizedPlan};
 pub use parser::parse;
 pub use physical::{
     physicalize, physicalize_with_statistics, render_physical_plan, AggregateMethod,
-    CostComparison, CostEstimate, DistinctMethod, ExecutionMode, ExplainRow, JoinMethod,
-    PhysicalOperator, PhysicalPlan, PlanCost, PlanningError, SortMethod, TableAccessMethod,
+    CandidateCostEvidence, CandidateFilterMethod, CostComparison, CostEstimate, DistinctMethod,
+    ExecutionMode, ExplainRow, HybridCandidateStrategy, HybridPlanningEvidence, HybridSearchMethod,
+    JoinMethod, PhysicalOperator, PhysicalPlan, PlanCost, PlanningError, SortMethod,
+    TableAccessMethod,
 };
 pub use plan::{
     lower, AdministrationCommand, LogicalOperator, LogicalOutput, LogicalPlan, TransactionAction,

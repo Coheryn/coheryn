@@ -27,7 +27,7 @@ SQL binding, comparison, indexes, expression evaluation, schema migration, langu
 - `TIMESTAMP` MUST distinguish instant semantics from local civil date/time semantics. Time-zone database version dependencies require explicit metadata.
 - `UUID` has a canonical 16-byte logical representation and canonical textual formatting.
 - `JSON` retains a validated logical document. Canonical comparison/index rules must be explicit; source-text preservation MAY be a separate option.
-- `VECTOR` declares element type and dimension. Large vector elements use native aligned segments rather than B+Tree leaf payloads.
+- `VECTOR` declares element type and dimension. Large vector elements use native aligned segments rather than B+Tree leaf payloads. RFC-0008 fixes their metadata, record, validation, and compact-reference contracts.
 - Model, prompt, AI value, memory, provenance, and evaluation objects are governed catalog identities with typed references, not magic string/blob conventions.
 - Type IDs and persistent row tags MUST never be silently reassigned. Unknown mandatory tags fail decoding.
 

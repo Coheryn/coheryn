@@ -1,0 +1,21 @@
+[package]
+name = "coheryn-vector"
+description = "Canonical vector values, records, and references for Coheryn"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+crc32c.workspace = true
+coheryn-buffer = { path = "../coheryn-buffer" }
+coheryn-page = { path = "../coheryn-page" }
+coheryn-storage = { path = "../coheryn-storage" }
+coheryn-vector-simd.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

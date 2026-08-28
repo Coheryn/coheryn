@@ -1,13 +1,15 @@
 use crate::{
     Assignment, BinaryOperator, ColumnDefinition, CreateIndexStatement, CreateTableStatement,
     DeleteStatement, Diagnostic, DropIndexStatement, DropTableStatement, Expression,
-    ExpressionKind, InsertStatement, JoinKind, Literal, NullOrdering, Parameter, ReindexStatement,
-    SelectItem, SelectStatement, SortDirection, Span, Spanned, SqlIdentifier, Statement,
-    StatementKind, UnaryOperator, UpdateStatement,
+    ExpressionKind, HybridSearchClause, InsertStatement, JoinKind, Literal, NullOrdering,
+    Parameter, ReindexStatement, SelectItem, SelectStatement, SortDirection, Span, Spanned,
+    SqlIdentifier, Statement, StatementKind, UnaryOperator, UpdateStatement,
 };
+use coheryn_candidate::MAX_CANDIDATES;
 use coheryn_catalog::{
     ColumnDescriptor, ColumnId, LogicalType, ObjectId, SystemCatalogSnapshot, TableDescriptor,
 };
+use coheryn_vector::{DenseVector, VectorElementType, VectorType};
 use std::collections::HashSet;
 
 /// One schema-version dependency used for prepared-plan invalidation.
@@ -236,6 +238,8 @@ pub struct BoundSelect {
     pub table_ids: Vec<ObjectId>,
     /// Typed join operations in authored order.
     pub joins: Vec<BoundJoin>,
+    /// Stable, validated hybrid retrieval request.
+    pub hybrid_search: Option<BoundHybridSearch>,
     /// Ordered typed result expressions and authored aliases.
     pub projection: Vec<(BoundExpression, Option<String>)>,
     /// Optional Boolean predicate.
@@ -250,6 +254,35 @@ pub struct BoundSelect {
     pub limit: Option<BoundExpression>,
     /// Optional integral output offset.
     pub offset: Option<BoundExpression>,
+}
+
+/// Catalog-bound and resource-validated native hybrid retrieval request.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BoundHybridSearch {
+    /// Stable source table identity.
+    pub table_id: ObjectId,
+    /// Stable text column identity.
+    pub text_column_id: ColumnId,
+    /// Stable vector column identity.
+    pub vector_column_id: ColumnId,
+    /// Catalog vector type/semantic-space contract.
+    pub vector_type: VectorType,
+    /// Authored text query.
+    pub text_query: String,
+    /// Finite dimension-matched F32 query vector.
+    pub vector_query: DenseVector,
+    /// Final fused row count.
+    pub k: usize,
+    /// Per-producer rank depth.
+    pub candidate_depth: usize,
+    /// Bounded ANN breadth.
+    pub ef_search: usize,
+    /// Nonnegative full-text rank weight.
+    pub text_weight: f64,
+    /// Nonnegative vector rank weight.
+    pub vector_weight: f64,
+    /// Positive reciprocal-rank constant.
+    pub rank_constant: f64,
 }
 
 /// One bound join against the next table input.
@@ -927,11 +960,17 @@ impl<'a> Binder<'a> {
         let order_by = self.select_ordering(select, &scope, &projection)?;
         let limit = self.integral_clause_scoped(select.limit.as_ref(), &scope, "LIMIT")?;
         let offset = self.integral_clause_scoped(select.offset.as_ref(), &scope, "OFFSET")?;
+        let hybrid_search = select
+            .hybrid_search
+            .as_ref()
+            .map(|hybrid| Self::bind_hybrid_search(select, hybrid, &scope))
+            .transpose()?;
         Ok((
             BoundSelect {
                 distinct: select.distinct,
                 table_ids,
                 joins,
+                hybrid_search,
                 projection,
                 filter,
                 group_by,
@@ -942,6 +981,149 @@ impl<'a> Binder<'a> {
             },
             dependencies,
         ))
+    }
+
+    #[allow(clippy::too_many_lines)] // Validation remains ordered to mirror the canonical clause.
+    fn bind_hybrid_search(
+        select: &SelectStatement,
+        hybrid: &HybridSearchClause,
+        scope: &[ScopeTable<'a>],
+    ) -> Result<BoundHybridSearch, Diagnostic> {
+        if scope.len() != 1
+            || !select.joins.is_empty()
+            || select.distinct
+            || !select.group_by.is_empty()
+            || select.having.is_some()
+            || !select.order_by.is_empty()
+            || select.offset.is_some()
+        {
+            return Err(Diagnostic::bind(
+                "SQL0212",
+                hybrid.span,
+                "SEARCH HYBRID requires one unjoined table and disallows DISTINCT, GROUP BY, HAVING, ORDER BY, and OFFSET",
+            ));
+        }
+        if select
+            .projection
+            .iter()
+            .any(|item| contains_aggregate_syntax(&item.expression))
+        {
+            return Err(Diagnostic::bind(
+                "SQL0212",
+                hybrid.span,
+                "SEARCH HYBRID projection cannot contain aggregates",
+            ));
+        }
+        let table = scope[0].table;
+        let text_column = resolve_column(table, &hybrid.text_column.value).ok_or_else(|| {
+            Diagnostic::bind(
+                "SQL0212",
+                hybrid.text_column.span,
+                format!(
+                    "unknown hybrid text column '{}'",
+                    hybrid.text_column.value.value
+                ),
+            )
+        })?;
+        if text_column.logical_type != LogicalType::Text {
+            return Err(type_error(
+                hybrid.text_column.span,
+                "SEARCH HYBRID text column must be TEXT",
+            ));
+        }
+        let vector_column =
+            resolve_column(table, &hybrid.vector_column.value).ok_or_else(|| {
+                Diagnostic::bind(
+                    "SQL0212",
+                    hybrid.vector_column.span,
+                    format!(
+                        "unknown hybrid vector column '{}'",
+                        hybrid.vector_column.value.value
+                    ),
+                )
+            })?;
+        let LogicalType::Vector(vector_type) = vector_column.logical_type else {
+            return Err(type_error(
+                hybrid.vector_column.span,
+                "SEARCH HYBRID vector column must be VECTOR",
+            ));
+        };
+        if vector_type.element_type() != VectorElementType::F32 {
+            return Err(type_error(
+                hybrid.vector_column.span,
+                "SEARCH HYBRID SQL vector literals currently require an F32 vector column",
+            ));
+        }
+        let values = hybrid
+            .vector_query
+            .iter()
+            .map(|value| {
+                value
+                    .value
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|value| value.is_finite())
+                    .ok_or_else(|| {
+                        Diagnostic::bind(
+                            "SQL0212",
+                            value.span,
+                            "hybrid vector component must be finite F32",
+                        )
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let vector_query = DenseVector::from_f32(&values).map_err(|error| {
+            Diagnostic::bind(
+                "SQL0212",
+                hybrid.span,
+                format!("invalid hybrid vector query: {error}"),
+            )
+        })?;
+        if vector_query.dimensions() != vector_type.dimensions() {
+            return Err(Diagnostic::bind(
+                "SQL0212",
+                hybrid.span,
+                "hybrid vector query dimensions disagree with the selected column",
+            ));
+        }
+        let text_weight = finite_f64(&hybrid.text_weight, "TEXT_WEIGHT")?;
+        let vector_weight = finite_f64(&hybrid.vector_weight, "VECTOR_WEIGHT")?;
+        let rank_constant = finite_f64(&hybrid.rank_constant, "RANK_CONSTANT")?;
+        if text_weight < 0.0
+            || vector_weight < 0.0
+            || !((text_weight + vector_weight).is_finite() && text_weight + vector_weight > 0.0)
+            || rank_constant <= 0.0
+        {
+            return Err(Diagnostic::bind(
+                "SQL0212",
+                hybrid.span,
+                "hybrid weights must be nonnegative with positive total and RANK_CONSTANT must be positive",
+            ));
+        }
+        let k = positive_select_limit(select.limit.as_ref(), hybrid.span)?;
+        let candidate_depth = bounded_usize(&hybrid.candidate_depth, "CANDIDATE_DEPTH")?;
+        let ef_search = bounded_usize(&hybrid.ef_search, "EF_SEARCH")?;
+        if candidate_depth < k || ef_search < candidate_depth {
+            return Err(Diagnostic::bind(
+                "SQL0212",
+                hybrid.span,
+                "SEARCH HYBRID requires LIMIT <= CANDIDATE_DEPTH <= EF_SEARCH",
+            ));
+        }
+        Ok(BoundHybridSearch {
+            table_id: table.object_id,
+            text_column_id: text_column.column_id,
+            vector_column_id: vector_column.column_id,
+            vector_type,
+            text_query: hybrid.text_query.value.clone(),
+            vector_query,
+            k,
+            candidate_depth,
+            ef_search,
+            text_weight,
+            vector_weight,
+            rank_constant,
+        })
     }
 
     fn select_scope(&mut self, select: &SelectStatement) -> Result<SelectScope<'a>, Diagnostic> {
@@ -1803,6 +1985,61 @@ fn require_type(
     }
 }
 
+fn finite_f64(value: &Spanned<String>, label: &str) -> Result<f64, Diagnostic> {
+    value
+        .value
+        .parse::<f64>()
+        .ok()
+        .filter(|value| value.is_finite())
+        .ok_or_else(|| {
+            Diagnostic::bind(
+                "SQL0212",
+                value.span,
+                format!("{label} must be a finite numeric literal"),
+            )
+        })
+}
+
+fn bounded_usize(value: &Spanned<String>, label: &str) -> Result<usize, Diagnostic> {
+    value
+        .value
+        .parse::<usize>()
+        .ok()
+        .filter(|value| *value != 0 && *value <= MAX_CANDIDATES)
+        .ok_or_else(|| {
+            Diagnostic::bind(
+                "SQL0212",
+                value.span,
+                format!("{label} must be an integer in 1..={MAX_CANDIDATES}"),
+            )
+        })
+}
+
+fn positive_select_limit(limit: Option<&Expression>, span: Span) -> Result<usize, Diagnostic> {
+    let Some(Expression {
+        kind: ExpressionKind::Literal(Literal::Number(value)),
+        span: limit_span,
+    }) = limit
+    else {
+        return Err(Diagnostic::bind(
+            "SQL0212",
+            span,
+            "SEARCH HYBRID requires a positive literal LIMIT",
+        ));
+    };
+    value
+        .parse::<usize>()
+        .ok()
+        .filter(|value| *value != 0 && *value <= MAX_CANDIDATES)
+        .ok_or_else(|| {
+            Diagnostic::bind(
+                "SQL0212",
+                *limit_span,
+                format!("hybrid LIMIT must be in 1..={MAX_CANDIDATES}"),
+            )
+        })
+}
+
 fn bound_column(table: &TableDescriptor, column: &ColumnDescriptor, span: Span) -> BoundExpression {
     bound_column_at(table, column, 0, false, span)
 }
@@ -2207,6 +2444,9 @@ mod tests {
             }],
             indexes: Vec::new(),
             statistics: Vec::new(),
+            vector_segments: Vec::new(),
+            hnsw_indexes: Vec::new(),
+            full_text_indexes: Vec::new(),
         }
     }
 
@@ -2246,6 +2486,27 @@ mod tests {
         catalog
     }
 
+    fn hybrid_catalog() -> SystemCatalogSnapshot {
+        let mut catalog = catalog();
+        let vector_type = VectorType::new(
+            VectorElementType::F32,
+            2,
+            coheryn_vector::DistanceMetric::SquaredEuclidean,
+            coheryn_vector::NormalizationPolicy::Unrestricted,
+            coheryn_vector::VectorSpaceId::new([3; 32]).unwrap(),
+        )
+        .unwrap();
+        catalog.next_column_id = 4;
+        catalog.tables[0].columns.push(ColumnDescriptor {
+            column_id: ColumnId::new(3).unwrap(),
+            ordinal: 2,
+            name: "Embedding".into(),
+            logical_type: LogicalType::Vector(vector_type),
+            nullable: false,
+        });
+        catalog
+    }
+
     #[test]
     fn binds_ids_types_wildcards_and_schema_dependencies() {
         let catalog = catalog();
@@ -2280,6 +2541,38 @@ mod tests {
             select.filter.unwrap().data_type.logical_type,
             Some(LogicalType::Boolean)
         );
+    }
+
+    #[test]
+    fn binds_hybrid_search_to_stable_columns_and_validated_vector_shape() {
+        let catalog = hybrid_catalog();
+        let statement = parse(
+            "SELECT body FROM documents SEARCH HYBRID (\
+             TEXT_COLUMN = body, VECTOR_COLUMN = embedding, TEXT_QUERY = 'alpha', \
+             VECTOR_QUERY = (0.1, 0.2), TEXT_WEIGHT = 0.4, VECTOR_WEIGHT = 0.6, \
+             CANDIDATE_DEPTH = 20, EF_SEARCH = 64, RANK_CONSTANT = 60) LIMIT 5",
+        )
+        .unwrap();
+        let bound = bind(&statement, &catalog).unwrap();
+        let BoundStatementKind::Select(select) = bound.kind else {
+            panic!("expected SELECT");
+        };
+        let hybrid = select.hybrid_search.unwrap();
+        assert_eq!(hybrid.table_id, ObjectId::new(1).unwrap());
+        assert_eq!(hybrid.text_column_id, ColumnId::new(1).unwrap());
+        assert_eq!(hybrid.vector_column_id, ColumnId::new(3).unwrap());
+        assert_eq!(hybrid.vector_query.dimensions(), 2);
+        assert_eq!(hybrid.k, 5);
+        assert_eq!(hybrid.candidate_depth, 20);
+        assert_eq!(hybrid.ef_search, 64);
+
+        for sql in [
+            "SELECT body FROM documents SEARCH HYBRID (TEXT_COLUMN = body, VECTOR_COLUMN = embedding, TEXT_QUERY = 'alpha', VECTOR_QUERY = (0.1), TEXT_WEIGHT = 0.4, VECTOR_WEIGHT = 0.6, CANDIDATE_DEPTH = 20, EF_SEARCH = 64, RANK_CONSTANT = 60) LIMIT 5",
+            "SELECT body FROM documents SEARCH HYBRID (TEXT_COLUMN = body, VECTOR_COLUMN = embedding, TEXT_QUERY = 'alpha', VECTOR_QUERY = (0.1, 0.2), TEXT_WEIGHT = 0, VECTOR_WEIGHT = 0, CANDIDATE_DEPTH = 20, EF_SEARCH = 64, RANK_CONSTANT = 60) LIMIT 5",
+            "SELECT body FROM documents SEARCH HYBRID (TEXT_COLUMN = body, VECTOR_COLUMN = embedding, TEXT_QUERY = 'alpha', VECTOR_QUERY = (0.1, 0.2), TEXT_WEIGHT = 0.4, VECTOR_WEIGHT = 0.6, CANDIDATE_DEPTH = 20, EF_SEARCH = 64, RANK_CONSTANT = 60)",
+        ] {
+            assert_eq!(bind(&parse(sql).unwrap(), &catalog).unwrap_err().stage, crate::SqlStage::Bind);
+        }
     }
 
     #[test]

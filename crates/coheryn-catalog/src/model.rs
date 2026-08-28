@@ -1,5 +1,6 @@
 use super::{validate_objects, CatalogError, ObjectId, ObjectKind, OwnedObject};
 use coheryn_page::PageId;
+use coheryn_vector::VectorType;
 use std::collections::{HashMap, HashSet};
 
 /// Stable nonzero column identity. IDs are never reused within a database.
@@ -24,20 +25,36 @@ impl ColumnId {
 
 /// Logical scalar types accepted by the initial relational catalog.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u16)]
 pub enum LogicalType {
     /// Boolean value.
-    Boolean = 1,
+    Boolean,
     /// Signed 64-bit integer.
-    Int64 = 2,
+    Int64,
     /// Unsigned 64-bit integer.
-    UInt64 = 3,
+    UInt64,
     /// IEEE-754 binary64 value.
-    Float64 = 4,
+    Float64,
     /// UTF-8 text value.
-    Text = 5,
+    Text,
     /// Arbitrary bytes.
-    Blob = 6,
+    Blob,
+    /// Parameterized dense vector stored in an authoritative vector segment.
+    Vector(VectorType),
+}
+
+impl LogicalType {
+    /// Returns the stable catalog type tag.
+    pub const fn persistent_tag(self) -> u16 {
+        match self {
+            Self::Boolean => 1,
+            Self::Int64 => 2,
+            Self::UInt64 => 3,
+            Self::Float64 => 4,
+            Self::Text => 5,
+            Self::Blob => 6,
+            Self::Vector(_) => 7,
+        }
+    }
 }
 
 impl TryFrom<u16> for LogicalType {
@@ -129,6 +146,121 @@ pub struct TableStatisticsDescriptor {
     pub columns: Vec<ColumnStatisticsDescriptor>,
 }
 
+/// One catalog-owned authoritative vector segment.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct VectorSegmentDescriptor {
+    /// Identity shared with the physical ownership descriptor and references.
+    pub object_id: ObjectId,
+    /// First page of the immutable segment chain.
+    pub root: PageId,
+    /// Complete type and semantic-space contract for every contained record.
+    pub vector_type: VectorType,
+}
+
+/// Durable lifecycle state of one derived HNSW graph.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum HnswIndexState {
+    /// Graph construction has not published a queryable generation.
+    Building = 1,
+    /// Graph is eligible when its source binding remains current.
+    Current = 2,
+    /// Graph is known to lag its authoritative source.
+    Stale = 3,
+    /// A background repair/rebuild is in progress.
+    Recovering = 4,
+    /// Construction or validation failed; exact fallback is required.
+    Failed = 5,
+}
+
+impl TryFrom<u8> for HnswIndexState {
+    type Error = CatalogError;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            1 => Ok(Self::Building),
+            2 => Ok(Self::Current),
+            3 => Ok(Self::Stale),
+            4 => Ok(Self::Recovering),
+            5 => Ok(Self::Failed),
+            _ => Err(CatalogError::InvalidDescriptor("invalid HNSW state")),
+        }
+    }
+}
+
+/// One catalog-owned rebuildable HNSW graph.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HnswIndexDescriptor {
+    /// Identity shared with graph ownership metadata.
+    pub object_id: ObjectId,
+    /// Authoritative vector segment indexed by this graph.
+    pub segment_id: ObjectId,
+    /// First page of the immutable graph chain.
+    pub root: PageId,
+    /// Exact authoritative segment root observed by the build.
+    pub source_root: PageId,
+    /// Complete semantic vector contract observed by the build.
+    pub vector_type: VectorType,
+    /// Maximum base-layer neighbor count.
+    pub m: u16,
+    /// Construction candidate breadth.
+    pub ef_construction: u32,
+    /// Nonzero immutable build generation.
+    pub build_generation: u64,
+    /// Greatest incorporated commit sequence; zero for whole-segment builds.
+    pub applied_commit_sequence: u64,
+    /// Explicit persisted lifecycle state.
+    pub state: HnswIndexState,
+}
+
+/// Persistent lifecycle state for one rebuildable full-text index.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum FullTextIndexState {
+    /// Immutable segment is current for its exact source boundary.
+    Current = 1,
+    /// Source advanced and authoritative fallback is required.
+    Stale = 2,
+    /// Validation failed and authoritative fallback is required.
+    Failed = 3,
+}
+
+impl TryFrom<u8> for FullTextIndexState {
+    type Error = CatalogError;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            1 => Ok(Self::Current),
+            2 => Ok(Self::Stale),
+            3 => Ok(Self::Failed),
+            _ => Err(CatalogError::InvalidDescriptor("invalid full-text state")),
+        }
+    }
+}
+
+/// One catalog-owned rebuildable full-text segment.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FullTextIndexDescriptor {
+    /// Identity shared with segment ownership metadata.
+    pub object_id: ObjectId,
+    /// Authoritative source table.
+    pub table_id: ObjectId,
+    /// Stable indexed text column.
+    pub column_id: ColumnId,
+    /// First immutable full-text page.
+    pub root: PageId,
+    /// Exact source schema version observed during build.
+    pub schema_version: u32,
+    /// Stable tokenizer semantic version.
+    pub tokenizer_version: coheryn_fulltext::TokenizerVersion,
+    /// Nonzero immutable build generation.
+    pub build_generation: u64,
+    /// Serializable source snapshot boundary.
+    pub applied_commit_sequence: u64,
+    /// Explicit derived-index state.
+    pub state: FullTextIndexState,
+}
+
 /// Complete immutable logical and physical system-catalog state.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SystemCatalogSnapshot {
@@ -146,6 +278,12 @@ pub struct SystemCatalogSnapshot {
     pub indexes: Vec<IndexDescriptor>,
     /// Collected optimizer statistics ordered by table object ID.
     pub statistics: Vec<TableStatisticsDescriptor>,
+    /// Authoritative vector segments ordered by object ID.
+    pub vector_segments: Vec<VectorSegmentDescriptor>,
+    /// Derived HNSW graphs ordered by index object ID.
+    pub hnsw_indexes: Vec<HnswIndexDescriptor>,
+    /// Derived full-text segments ordered by index object ID.
+    pub full_text_indexes: Vec<FullTextIndexDescriptor>,
 }
 
 impl SystemCatalogSnapshot {
@@ -167,6 +305,9 @@ impl SystemCatalogSnapshot {
         let (table_columns, max_column_id) = validate_tables(&self.tables, &ownership)?;
         validate_indexes(&self.indexes, &ownership, &table_columns)?;
         validate_statistics(&self.statistics, &self.tables)?;
+        validate_vector_segments(&self.vector_segments, &ownership)?;
+        validate_hnsw_indexes(&self.hnsw_indexes, &self.vector_segments, &ownership)?;
+        validate_full_text_indexes(&self.full_text_indexes, &self.tables, &ownership)?;
         let max_object_id = self
             .objects
             .iter()
@@ -178,12 +319,27 @@ impl SystemCatalogSnapshot {
                 "catalog watermark was reused",
             ));
         }
-        let relational_owners = self
+        let described_owners = self
             .objects
             .iter()
-            .filter(|owner| matches!(owner.kind, ObjectKind::Table | ObjectKind::Index))
+            .filter(|owner| {
+                matches!(
+                    owner.kind,
+                    ObjectKind::Table
+                        | ObjectKind::Index
+                        | ObjectKind::VectorSegment
+                        | ObjectKind::HnswIndex
+                        | ObjectKind::FullTextIndex
+                )
+            })
             .count();
-        if relational_owners != self.tables.len() + self.indexes.len() {
+        if described_owners
+            != self.tables.len()
+                + self.indexes.len()
+                + self.vector_segments.len()
+                + self.hnsw_indexes.len()
+                + self.full_text_indexes.len()
+        {
             return Err(CatalogError::InvalidDescriptor(
                 "unmatched ownership descriptor",
             ));
@@ -198,6 +354,107 @@ impl SystemCatalogSnapshot {
             .iter()
             .find(|table| lookup_key(&table.name) == key)
     }
+}
+
+fn validate_full_text_indexes(
+    indexes: &[FullTextIndexDescriptor],
+    tables: &[TableDescriptor],
+    ownership: &HashMap<ObjectId, &OwnedObject>,
+) -> Result<(), CatalogError> {
+    let mut prior = None;
+    for index in indexes {
+        if prior.is_some_and(|prior| prior >= index.object_id) {
+            return Err(CatalogError::InvalidDescriptor(
+                "unordered full-text indexes",
+            ));
+        }
+        prior = Some(index.object_id);
+        validate_owner(
+            ownership.get(&index.object_id).copied(),
+            index.object_id,
+            ObjectKind::FullTextIndex,
+            index.root,
+        )?;
+        let table = tables
+            .iter()
+            .find(|table| table.object_id == index.table_id)
+            .ok_or(CatalogError::InvalidDescriptor(
+                "full-text index references a missing table",
+            ))?;
+        let column = table
+            .columns
+            .iter()
+            .find(|column| column.column_id == index.column_id)
+            .ok_or(CatalogError::InvalidDescriptor(
+                "full-text index references a missing column",
+            ))?;
+        if column.logical_type != LogicalType::Text
+            || index.schema_version != table.schema_version
+            || index.build_generation == 0
+            || index.applied_commit_sequence == 0
+        {
+            return Err(CatalogError::InvalidDescriptor(
+                "invalid full-text descriptor",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_hnsw_indexes(
+    indexes: &[HnswIndexDescriptor],
+    segments: &[VectorSegmentDescriptor],
+    ownership: &HashMap<ObjectId, &OwnedObject>,
+) -> Result<(), CatalogError> {
+    let mut prior = None;
+    for index in indexes {
+        if prior.is_some_and(|prior| prior >= index.object_id) {
+            return Err(CatalogError::InvalidDescriptor("unordered HNSW indexes"));
+        }
+        prior = Some(index.object_id);
+        validate_owner(
+            ownership.get(&index.object_id).copied(),
+            index.object_id,
+            ObjectKind::HnswIndex,
+            index.root,
+        )?;
+        let segment = segments
+            .iter()
+            .find(|segment| segment.object_id == index.segment_id)
+            .ok_or(CatalogError::InvalidDescriptor(
+                "HNSW index references a missing vector segment",
+            ))?;
+        if index.source_root.0 == 0
+            || index.vector_type != segment.vector_type
+            || !(2..=128).contains(&index.m)
+            || index.ef_construction < u32::from(index.m)
+            || index.ef_construction > 1_048_576
+            || index.build_generation == 0
+        {
+            return Err(CatalogError::InvalidDescriptor("invalid HNSW descriptor"));
+        }
+    }
+    Ok(())
+}
+
+fn validate_vector_segments(
+    segments: &[VectorSegmentDescriptor],
+    ownership: &HashMap<ObjectId, &OwnedObject>,
+) -> Result<(), CatalogError> {
+    let mut prior = None;
+    for segment in segments {
+        if prior.is_some_and(|prior| prior >= segment.object_id) {
+            return Err(CatalogError::InvalidDescriptor("unordered vector segments"));
+        }
+        prior = Some(segment.object_id);
+        validate_owner(
+            ownership.get(&segment.object_id).copied(),
+            segment.object_id,
+            ObjectKind::VectorSegment,
+            segment.root,
+        )?;
+    }
+    Ok(())
 }
 
 fn validate_statistics(
@@ -405,6 +662,9 @@ mod tests {
                 column_ids: vec![column_id],
             }],
             statistics: Vec::new(),
+            vector_segments: Vec::new(),
+            hnsw_indexes: Vec::new(),
+            full_text_indexes: Vec::new(),
         }
     }
 

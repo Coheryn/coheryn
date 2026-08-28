@@ -9,8 +9,10 @@ repository.workspace = true
 
 [dependencies]
 coheryn-buffer = { path = "../coheryn-buffer" }
+coheryn-fulltext = { path = "../coheryn-fulltext" }
 coheryn-page = { path = "../coheryn-page" }
 coheryn-storage = { path = "../coheryn-storage" }
+coheryn-vector = { path = "../coheryn-vector" }
 
 [dev-dependencies]
 tempfile.workspace = true

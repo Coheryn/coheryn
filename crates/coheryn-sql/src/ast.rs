@@ -180,6 +180,8 @@ pub struct SelectStatement {
     pub from: Option<TableReference>,
     /// Chained inner joins in authored order.
     pub joins: Vec<JoinClause>,
+    /// Optional native authorization-safe hybrid retrieval clause.
+    pub hybrid_search: Option<HybridSearchClause>,
     /// Optional three-valued filter predicate.
     pub filter: Option<Expression>,
     /// Grouping expressions evaluated over filtered input rows.
@@ -192,6 +194,31 @@ pub struct SelectStatement {
     pub limit: Option<Expression>,
     /// Optional rows skipped before output.
     pub offset: Option<Expression>,
+}
+
+/// Explicit bounded native text/vector hybrid-search request.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HybridSearchClause {
+    /// Text column resolved during binding.
+    pub text_column: Spanned<SqlIdentifier>,
+    /// Vector column resolved during binding.
+    pub vector_column: Spanned<SqlIdentifier>,
+    /// Authored full-text query.
+    pub text_query: Spanned<String>,
+    /// Authored finite F32 query components.
+    pub vector_query: Vec<Spanned<String>>,
+    /// Authored nonnegative text weight.
+    pub text_weight: Spanned<String>,
+    /// Authored nonnegative vector weight.
+    pub vector_weight: Spanned<String>,
+    /// Per-producer candidate depth.
+    pub candidate_depth: Spanned<String>,
+    /// Bounded HNSW breadth.
+    pub ef_search: Spanned<String>,
+    /// Positive reciprocal-rank denominator constant.
+    pub rank_constant: Spanned<String>,
+    /// Complete clause source range.
+    pub span: Span,
 }
 
 /// One explicit inner join and its match predicate.

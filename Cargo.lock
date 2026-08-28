@@ -20,8 +20,11 @@ version = "0.1.0"
 dependencies = [
  "coheryn-btree",
  "coheryn-buffer",
+ "coheryn-candidate",
  "coheryn-catalog",
+ "coheryn-fulltext",
  "coheryn-heap",
+ "coheryn-hnsw",
  "coheryn-maintenance",
  "coheryn-mvcc",
  "coheryn-page",
@@ -29,6 +32,7 @@ dependencies = [
  "coheryn-storage",
  "coheryn-table",
  "coheryn-types",
+ "coheryn-vector",
  "coheryn-wal",
  "crc32c",
  "tempfile",
@@ -59,12 +63,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "coheryn-candidate"
+version = "0.1.0"
+
+[[package]]
 name = "coheryn-catalog"
 version = "0.1.0"
 dependencies = [
  "coheryn-buffer",
+ "coheryn-fulltext",
  "coheryn-page",
  "coheryn-storage",
+ "coheryn-vector",
  "tempfile",
 ]
 
@@ -76,6 +86,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "coheryn-fulltext"
+version = "0.1.0"
+dependencies = [
+ "coheryn-buffer",
+ "coheryn-candidate",
+ "coheryn-page",
+ "coheryn-storage",
+ "coheryn-types",
+ "crc32c",
+ "tempfile",
+]
+
+[[package]]
 name = "coheryn-heap"
 version = "0.1.0"
 dependencies = [
@@ -83,6 +106,19 @@ dependencies = [
  "coheryn-page",
  "coheryn-storage",
  "coheryn-types",
+ "coheryn-vector",
+ "tempfile",
+]
+
+[[package]]
+name = "coheryn-hnsw"
+version = "0.1.0"
+dependencies = [
+ "coheryn-buffer",
+ "coheryn-page",
+ "coheryn-storage",
+ "coheryn-vector",
+ "crc32c",
  "tempfile",
 ]
 
@@ -122,8 +158,11 @@ dependencies = [
 name = "coheryn-sql"
 version = "0.1.0"
 dependencies = [
+ "coheryn-candidate",
  "coheryn-catalog",
  "coheryn-page",
+ "coheryn-types",
+ "coheryn-vector",
 ]
 
 [[package]]
@@ -154,6 +193,22 @@ dependencies = [
 
 [[package]]
 name = "coheryn-types"
+version = "0.1.0"
+
+[[package]]
+name = "coheryn-vector"
+version = "0.1.0"
+dependencies = [
+ "coheryn-buffer",
+ "coheryn-page",
+ "coheryn-storage",
+ "coheryn-vector-simd",
+ "crc32c",
+ "tempfile",
+]
+
+[[package]]
+name = "coheryn-vector-simd"
 version = "0.1.0"
 
 [[package]]

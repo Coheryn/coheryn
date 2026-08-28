@@ -1,6 +1,8 @@
 use std::error::Error;
 use std::fmt;
 
+use coheryn_vector::{VectorId, VectorReference};
+
 const ROW_MAGIC: u32 = u32::from_le_bytes(*b"COHT");
 const ROW_VERSION: u16 = 1;
 const ROW_HEADER_SIZE: usize = 48;
@@ -12,6 +14,7 @@ const TYPE_FLOAT64: u8 = 4;
 const TYPE_TEXT: u8 = 5;
 const TYPE_BLOB: u8 = 6;
 const TYPE_OVERFLOW: u8 = 7;
+const TYPE_VECTOR_REFERENCE: u8 = 8;
 
 /// Reference to a large value stored outside the heap tuple.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -41,6 +44,8 @@ pub enum StoredValue {
     Blob(Vec<u8>),
     /// Out-of-line text/blob reference.
     Overflow(OverflowRef),
+    /// Generation-qualified reference to an authoritative vector record.
+    Vector(VectorReference),
 }
 
 /// Version and visibility fields persisted with each tuple.
@@ -122,6 +127,12 @@ pub fn encode_row(metadata: RowMetadata, values: &[StoredValue]) -> Result<Vec<u
                 data.push(TYPE_OVERFLOW);
                 data.extend_from_slice(&value.first_page.to_le_bytes());
                 data.extend_from_slice(&value.length.to_le_bytes());
+            }
+            StoredValue::Vector(value) => {
+                data.push(TYPE_VECTOR_REFERENCE);
+                data.extend_from_slice(&value.segment_id().to_le_bytes());
+                data.extend_from_slice(&value.vector_id().get().to_le_bytes());
+                data.extend_from_slice(&value.generation().to_le_bytes());
             }
         }
     }
@@ -262,6 +273,14 @@ fn decode_value(bytes: &[u8]) -> Result<StoredValue, RowError> {
             length: get_u64(body, 8),
         })),
         TYPE_OVERFLOW => Err(RowError::InvalidScalar("overflow reference")),
+        TYPE_VECTOR_REFERENCE if body.len() == 24 => {
+            let vector_id = VectorId::new(get_u64(body, 8))
+                .ok_or(RowError::InvalidScalar("vector reference"))?;
+            VectorReference::new(get_u64(body, 0), vector_id, get_u64(body, 16))
+                .map(StoredValue::Vector)
+                .ok_or(RowError::InvalidScalar("vector reference"))
+        }
+        TYPE_VECTOR_REFERENCE => Err(RowError::InvalidScalar("vector reference")),
         other => Err(RowError::UnknownType(other)),
     }
 }
@@ -382,6 +401,7 @@ mod tests {
                     first_page: 91,
                     length: 1_000_000,
                 }),
+                StoredValue::Vector(VectorReference::new(4, VectorId::new(8).unwrap(), 2).unwrap()),
             ],
         };
         let encoded = encode_row(record.metadata, &record.values).unwrap();

@@ -25,7 +25,12 @@ Pre-V1 persistent contracts may change only through a new or superseding RFC plu
 | [RFC-0005](0005-write-ahead-log-and-recovery.md) | Physiological WAL and recovery | Implemented (pre-V1) |
 | [RFC-0006](0006-mvcc-and-isolation.md) | MVCC, isolation, and reclamation boundaries | Implemented (pre-V1) |
 | [RFC-0007](0007-core-type-system.md) | Core and AI-native type system | Accepted; foundation partial |
+| [RFC-0008](0008-vector-storage.md) | Authoritative vector storage and references | Accepted; foundation implemented (pre-V1) |
+| [RFC-0009](0009-hnsw.md) | Native HNSW derived-index lifecycle | Accepted; construction/traversal implemented (pre-V1) |
 | [RFC-0010](0010-query-pipeline-and-execution.md) | Query pipeline and direct/batch execution interfaces | Accepted |
+| [RFC-0011](0011-candidate-set.md) | Typed candidate composition and authorization ordering | Accepted; SQL execution implemented (pre-V1) |
+| [RFC-0021](0021-full-text-search.md) | Native full-text tokenization, postings, and BM25 | Accepted; durable lifecycle implemented (pre-V1) |
+| [RFC-0022](0022-hybrid-retrieval.md) | Native authorization-safe hybrid retrieval and rank fusion | Accepted; runtime, SQL, and filter-aware planning implemented (pre-V1) |
 | [RFC-0020](0020-backup-and-recovery.md) | Backup and recovery | Implemented (pre-V1) |
 | [RFC-0025](0025-heap-mvcc-version-chains-and-vacuum.md) | Heap MVCC version chains and incremental vacuum | Implemented (pre-V1) |
 | [RFC-0026](0026-durable-ownership-checkpoints-and-reclamation.md) | Durable ownership, outcome checkpoints, and global reclamation | Implemented (pre-V1) |
@@ -40,9 +45,6 @@ The remaining architecture RFCs are created just before their owning milestone, 
 
 | RFC | Decision | Required before |
 |---|---|---|
-| RFC-0008 | Vector storage | M4 vector storage |
-| RFC-0009 | HNSW | M4 approximate search |
-| RFC-0011 | CandidateSet | M4 hybrid planning |
 | RFC-0012 | AI value model | M5 AI state |
 | RFC-0013 | AI consistency | M5 generated values/jobs |
 | RFC-0014 | Model objects | M5 model catalog |
@@ -51,8 +53,6 @@ The remaining architecture RFCs are created just before their owning milestone, 
 | RFC-0017 | Coheryn Memory | M6 agent memory |
 | RFC-0018 | Model migration | M5 model migration |
 | RFC-0019 | Encryption | M8 encryption architecture |
-| RFC-0021 | Full-text search | M4 text search |
-| RFC-0022 | Hybrid retrieval | M4 hybrid planning |
 | RFC-0023 | Serializable isolation | M2 final hardening |
 | RFC-0024 | Security policy model | M8 security hardening |
 

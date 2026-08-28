@@ -4,8 +4,9 @@ mod model;
 mod system;
 
 pub use model::{
-    ColumnDescriptor, ColumnId, ColumnStatisticsDescriptor, IndexDescriptor, LogicalType,
-    SystemCatalogSnapshot, TableDescriptor, TableStatisticsDescriptor,
+    ColumnDescriptor, ColumnId, ColumnStatisticsDescriptor, FullTextIndexDescriptor,
+    FullTextIndexState, HnswIndexDescriptor, HnswIndexState, IndexDescriptor, LogicalType,
+    SystemCatalogSnapshot, TableDescriptor, TableStatisticsDescriptor, VectorSegmentDescriptor,
 };
 pub use system::SystemCatalog;
 
@@ -58,6 +59,12 @@ pub enum ObjectKind {
     Index = 2,
     /// Internal engine-owned structure.
     System = 3,
+    /// Authoritative dense-vector record segment.
+    VectorSegment = 4,
+    /// Rebuildable HNSW vector acceleration graph.
+    HnswIndex = 5,
+    /// Rebuildable full-text acceleration segment.
+    FullTextIndex = 6,
 }
 
 impl TryFrom<u16> for ObjectKind {
@@ -68,6 +75,9 @@ impl TryFrom<u16> for ObjectKind {
             1 => Ok(Self::Table),
             2 => Ok(Self::Index),
             3 => Ok(Self::System),
+            4 => Ok(Self::VectorSegment),
+            5 => Ok(Self::HnswIndex),
+            6 => Ok(Self::FullTextIndex),
             _ => Err(CatalogError::InvalidObjectKind(value)),
         }
     }

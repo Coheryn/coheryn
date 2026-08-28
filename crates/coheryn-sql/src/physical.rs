@@ -5,7 +5,9 @@ use crate::{
     NormalizationReport, SchemaDependency, StatisticsError, StatisticsProvider, TableStatistics,
     TransactionAction,
 };
+use coheryn_candidate::AuthorizedCandidateSet;
 use coheryn_catalog::{ObjectId, SystemCatalogSnapshot};
+use coheryn_types::RowId;
 use std::error::Error;
 use std::fmt;
 
@@ -33,6 +35,49 @@ pub enum ExecutionMode {
 pub enum TableAccessMethod {
     /// Snapshot-visible heap tuples in stable logical row-ID order.
     HeapScan,
+}
+
+/// Governed algorithm for applying an authorization-certified candidate set.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CandidateFilterMethod {
+    /// Canonical binary-search membership without auxiliary allocation.
+    BinarySearch,
+}
+
+/// Auditable evidence carried by a physical candidate filter.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CandidateCostEvidence {
+    /// Number of authorized identities available to the operator.
+    pub candidate_count: u64,
+    /// Security-policy generation certifying those identities.
+    pub policy_generation: u64,
+}
+
+/// Governed hybrid rank-combination algorithm.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HybridSearchMethod {
+    /// RFC-0022 normalized weighted reciprocal-rank fusion.
+    WeightedReciprocalRank,
+}
+
+/// Candidate-generation order selected for governed hybrid retrieval.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HybridCandidateStrategy {
+    /// Materialize and narrow the certified relational input before retrieval.
+    StructuredFirst,
+    /// Retrieve directly from a scan-adjacent certified scope without a predicate.
+    SemanticFirst,
+}
+
+/// Auditable proof and cost inputs for hybrid candidate-generation selection.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HybridPlanningEvidence {
+    /// Certified scope evidence, absent for an unexecutable ordinary plan.
+    pub authorization: Option<CandidateCostEvidence>,
+    /// Schema-scoped analyzed source cardinality, when available.
+    pub table_rows: CardinalityEstimate,
+    /// Whether a structured predicate must narrow the scope before retrieval.
+    pub structured_filter: bool,
 }
 
 /// Physical duplicate-elimination algorithm.
@@ -230,6 +275,19 @@ fn render_operator(operator: &PhysicalOperator, depth: usize, rows: &mut Vec<Exp
         }
         PhysicalOperator::Values { rows } => format!("Values rows={}", rows.len()),
         PhysicalOperator::Filter { .. } => "Filter".into(),
+        PhysicalOperator::CandidateFilter {
+            method, evidence, ..
+        } => format!(
+            "CandidateFilter method={method:?} candidates={} policy_generation={}",
+            evidence.candidate_count, evidence.policy_generation
+        ),
+        PhysicalOperator::HybridSearch {
+            request,
+            method,
+            strategy,
+            evidence,
+            ..
+        } => render_hybrid_operator(request, *method, *strategy, *evidence),
         PhysicalOperator::Join { kind, method, .. } => {
             format!("Join kind={kind:?} method={method:?}")
         }
@@ -280,6 +338,8 @@ fn render_operator(operator: &PhysicalOperator, depth: usize, rows: &mut Vec<Exp
     });
     match operator {
         PhysicalOperator::Filter { input, .. }
+        | PhysicalOperator::CandidateFilter { input, .. }
+        | PhysicalOperator::HybridSearch { input, .. }
         | PhysicalOperator::Project { input, .. }
         | PhysicalOperator::Distinct { input, .. }
         | PhysicalOperator::Aggregate { input, .. }
@@ -302,6 +362,41 @@ fn render_operator(operator: &PhysicalOperator, depth: usize, rows: &mut Vec<Exp
         | PhysicalOperator::TransactionControl(_)
         | PhysicalOperator::Administration(_) => {}
     }
+}
+
+fn render_hybrid_operator(
+    request: &crate::BoundHybridSearch,
+    method: HybridSearchMethod,
+    strategy: HybridCandidateStrategy,
+    evidence: HybridPlanningEvidence,
+) -> String {
+    let authorization = evidence.authorization.map_or_else(
+        || ("required", "unknown".into(), "unknown".into()),
+        |value| {
+            (
+                "certified",
+                value.candidate_count.to_string(),
+                value.policy_generation.to_string(),
+            )
+        },
+    );
+    format!(
+        "HybridSearch method={method:?} strategy={strategy:?} table_id={} text_column_id={} vector_column_id={} k={} candidate_depth={} ef_search={} text_weight={} vector_weight={} rank_constant={} authorization={} candidates={} policy_generation={} table_rows={} structured_filter={}",
+        request.table_id.get(),
+        request.text_column_id.get(),
+        request.vector_column_id.get(),
+        request.k,
+        request.candidate_depth,
+        request.ef_search,
+        request.text_weight,
+        request.vector_weight,
+        request.rank_constant,
+        authorization.0,
+        authorization.1,
+        authorization.2,
+        cardinality_name(evidence.table_rows),
+        evidence.structured_filter,
+    )
 }
 
 const fn execution_mode_name(mode: ExecutionMode) -> &'static str {
@@ -353,6 +448,30 @@ pub enum PhysicalOperator {
         input: Box<Self>,
         /// Bound Boolean predicate.
         predicate: BoundExpression,
+    },
+    /// Authorization-certified row-identity restriction.
+    CandidateFilter {
+        /// Identity-preserving input operator.
+        input: Box<Self>,
+        /// Canonical authorized identities and producer evidence.
+        candidates: AuthorizedCandidateSet<RowId>,
+        /// Selected bounded membership algorithm.
+        method: CandidateFilterMethod,
+        /// Cost and policy evidence exposed through `EXPLAIN`.
+        evidence: CandidateCostEvidence,
+    },
+    /// Authorization-gated native semantic producers plus weighted rank fusion.
+    HybridSearch {
+        /// Filtered identity-preserving input containing a certified scope.
+        input: Box<Self>,
+        /// Stable bound source/query configuration.
+        request: crate::BoundHybridSearch,
+        /// Selected fusion algorithm.
+        method: HybridSearchMethod,
+        /// Selected safe candidate-generation order.
+        strategy: HybridCandidateStrategy,
+        /// Authorization, predicate, and statistics evidence for the choice.
+        evidence: HybridPlanningEvidence,
     },
     /// Predicate inner join.
     Join {
@@ -600,6 +719,7 @@ struct OperatorEstimate {
     blocking: bool,
 }
 
+#[allow(clippy::too_many_lines)] // Central exhaustive costing prevents unaccounted operators.
 fn estimate_operator(
     operator: &LogicalOperator,
     dependencies: &[SchemaDependency],
@@ -630,6 +750,12 @@ fn estimate_operator(
         LogicalOperator::Filter { input, .. } => {
             // Without predicate distribution evidence, every input row may pass.
             estimate_operator(input, dependencies, provider)
+        }
+        LogicalOperator::CandidateFilter { input, candidates } => {
+            estimate_candidate_filter(input, candidates.len() as u64, dependencies, provider)
+        }
+        LogicalOperator::HybridSearch { input, request } => {
+            estimate_hybrid(input, request, dependencies, provider)
         }
         LogicalOperator::Join {
             kind, left, right, ..
@@ -702,6 +828,46 @@ fn estimate_operator(
         }),
         LogicalOperator::Explain { .. } => unreachable!("EXPLAIN is physicalized at plan root"),
     }
+}
+
+fn estimate_hybrid(
+    input: &LogicalOperator,
+    request: &crate::BoundHybridSearch,
+    dependencies: &[SchemaDependency],
+    provider: &impl StatisticsProvider,
+) -> Result<OperatorEstimate, PlanningError> {
+    let mut estimate = estimate_operator(input, dependencies, provider)?;
+    let producer_work = u64::try_from(request.candidate_depth)
+        .unwrap_or(u64::MAX)
+        .saturating_mul(2);
+    estimate.work_rows = add_rows(
+        estimate.work_rows,
+        CardinalityEstimate::Known(producer_work),
+    );
+    estimate.output_rows = CardinalityEstimate::Known(u64::try_from(request.k).unwrap_or(u64::MAX));
+    estimate.blocking = true;
+    Ok(estimate)
+}
+
+fn estimate_candidate_filter(
+    input: &LogicalOperator,
+    candidate_count: u64,
+    dependencies: &[SchemaDependency],
+    provider: &impl StatisticsProvider,
+) -> Result<OperatorEstimate, PlanningError> {
+    let mut estimate = estimate_operator(input, dependencies, provider)?;
+    let probes = match estimate.output_rows {
+        CardinalityEstimate::Known(rows) => {
+            CardinalityEstimate::Known(rows.saturating_mul(log2_ceil(candidate_count).max(1)))
+        }
+        CardinalityEstimate::Unknown => CardinalityEstimate::Unknown,
+    };
+    estimate.work_rows = add_rows(estimate.work_rows, probes);
+    estimate.output_rows = match estimate.output_rows {
+        CardinalityEstimate::Known(rows) => CardinalityEstimate::Known(rows.min(candidate_count)),
+        CardinalityEstimate::Unknown => CardinalityEstimate::Known(candidate_count),
+    };
+    Ok(estimate)
 }
 
 fn estimate_join(
@@ -885,6 +1051,8 @@ fn contains_scan(operator: &LogicalOperator) -> bool {
     match operator {
         LogicalOperator::TableScan { .. } => true,
         LogicalOperator::Filter { input, .. }
+        | LogicalOperator::CandidateFilter { input, .. }
+        | LogicalOperator::HybridSearch { input, .. }
         | LogicalOperator::Project { input, .. }
         | LogicalOperator::Distinct { input }
         | LogicalOperator::Aggregate { input, .. }
@@ -910,8 +1078,10 @@ fn contains_blocking_operator(operator: &LogicalOperator) -> bool {
         LogicalOperator::Distinct { .. }
         | LogicalOperator::Aggregate { .. }
         | LogicalOperator::Join { .. }
-        | LogicalOperator::Sort { .. } => true,
+        | LogicalOperator::Sort { .. }
+        | LogicalOperator::HybridSearch { .. } => true,
         LogicalOperator::Filter { input, .. }
+        | LogicalOperator::CandidateFilter { input, .. }
         | LogicalOperator::Project { input, .. }
         | LogicalOperator::Limit { input, .. }
         | LogicalOperator::Insert { input, .. }
@@ -929,6 +1099,69 @@ fn contains_blocking_operator(operator: &LogicalOperator) -> bool {
     }
 }
 
+fn select_hybrid_strategy(
+    input: &LogicalOperator,
+    request: &crate::BoundHybridSearch,
+    dependencies: &[SchemaDependency],
+    provider: &impl StatisticsProvider,
+) -> Result<(HybridCandidateStrategy, HybridPlanningEvidence), PlanningError> {
+    let structured_filter = matches!(input, LogicalOperator::Filter { .. });
+    let authorization = logical_authorization_evidence(input);
+    let table_rows = hybrid_table_rows(request.table_id, dependencies, provider)?;
+    let safe_semantic_scope = matches!(
+        input,
+        LogicalOperator::CandidateFilter { input, .. }
+            if matches!(input.as_ref(), LogicalOperator::TableScan { table_id } if *table_id == request.table_id)
+    );
+    let semantic_cost_is_known_lower = authorization.is_some_and(|scope| {
+        table_rows
+            .known()
+            .is_some_and(|rows| scope.candidate_count <= rows)
+    });
+    let strategy = if !structured_filter && safe_semantic_scope && semantic_cost_is_known_lower {
+        HybridCandidateStrategy::SemanticFirst
+    } else {
+        HybridCandidateStrategy::StructuredFirst
+    };
+    Ok((
+        strategy,
+        HybridPlanningEvidence {
+            authorization,
+            table_rows,
+            structured_filter,
+        },
+    ))
+}
+
+fn logical_authorization_evidence(input: &LogicalOperator) -> Option<CandidateCostEvidence> {
+    match input {
+        LogicalOperator::CandidateFilter { candidates, .. } => Some(CandidateCostEvidence {
+            candidate_count: u64::try_from(candidates.len()).unwrap_or(u64::MAX),
+            policy_generation: candidates.policy_generation(),
+        }),
+        LogicalOperator::Filter { input, .. } => logical_authorization_evidence(input),
+        _ => None,
+    }
+}
+
+fn hybrid_table_rows(
+    table_id: ObjectId,
+    dependencies: &[SchemaDependency],
+    provider: &impl StatisticsProvider,
+) -> Result<CardinalityEstimate, PlanningError> {
+    let Some(dependency) = dependencies
+        .iter()
+        .find(|dependency| dependency.object_id == table_id)
+    else {
+        return Ok(CardinalityEstimate::Unknown);
+    };
+    let Some(statistics) = provider.table_statistics(table_id, dependency.schema_version) else {
+        return Ok(CardinalityEstimate::Unknown);
+    };
+    validate_statistics(&statistics, table_id, dependency.schema_version)?;
+    Ok(statistics.row_count)
+}
+
 fn lower_operator(
     operator: &LogicalOperator,
     dependencies: &[SchemaDependency],
@@ -941,6 +1174,28 @@ fn lower_operator(
             input: Box::new(lower_operator(input, dependencies, provider)?),
             predicate: predicate.clone(),
         },
+        LogicalOperator::CandidateFilter { input, candidates } => {
+            PhysicalOperator::CandidateFilter {
+                input: Box::new(lower_operator(input, dependencies, provider)?),
+                candidates: candidates.clone(),
+                method: CandidateFilterMethod::BinarySearch,
+                evidence: CandidateCostEvidence {
+                    candidate_count: candidates.len() as u64,
+                    policy_generation: candidates.policy_generation(),
+                },
+            }
+        }
+        LogicalOperator::HybridSearch { input, request } => {
+            let (strategy, evidence) =
+                select_hybrid_strategy(input, request, dependencies, provider)?;
+            PhysicalOperator::HybridSearch {
+                input: Box::new(lower_operator(input, dependencies, provider)?),
+                request: request.clone(),
+                method: HybridSearchMethod::WeightedReciprocalRank,
+                strategy,
+                evidence,
+            }
+        }
         LogicalOperator::Join {
             kind,
             left,
@@ -1723,6 +1978,9 @@ mod tests {
             }],
             indexes: Vec::new(),
             statistics: Vec::new(),
+            vector_segments: Vec::new(),
+            hnsw_indexes: Vec::new(),
+            full_text_indexes: Vec::new(),
         }
     }
 }

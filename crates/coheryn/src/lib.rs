@@ -15,16 +15,38 @@ mod runtime;
 mod secondary_index;
 
 pub use admin::{
-    AnalyzeReport, DeepIntegrityReport, ReindexReport, RuntimeVacuumReport, TableVacuumReport,
-    VacuumOptions,
+    AnalyzeReport, CandidateAuthorizationReport, DeepIntegrityReport, FullTextBuildReport,
+    FullTextDropReport, FullTextFallbackReason, GovernedFullTextSearchReport,
+    GovernedHybridSearchReport, GovernedVectorSearchReport, HnswBuildReport, HnswDropReport,
+    HnswFallbackReason, HybridSearchOptions, ReindexReport, RuntimeVacuumReport, TableVacuumReport,
+    VacuumOptions, VectorCompactionReport,
 };
 pub use backup::{BackupError, BackupReport, RestoreReport};
+pub use coheryn_candidate::{
+    AuthorizedCandidateSet, Candidate, CandidateBatches, CandidateEvidence, CandidateMapError,
+    CandidateScore, CandidateSet, CandidateSetError, RankFusionSourceReport, RankSourceId,
+    RankedCandidateSource, ReciprocalRankFusionReport, ScoreChannelId, BM25_SCORE_CHANNEL,
+    FULL_TEXT_RANK_SOURCE, HYBRID_RRF_SCORE_CHANNEL, MAX_CANDIDATES, VECTOR_DISTANCE_CHANNEL,
+    VECTOR_RANK_SOURCE,
+};
 pub use coheryn_catalog::{
-    ColumnDescriptor, ColumnId, ColumnStatisticsDescriptor, IndexDescriptor, LogicalType, ObjectId,
-    ObjectKind, OwnedObject, OwnershipCatalog, ReclamationReport, SystemCatalog,
-    SystemCatalogSnapshot, TableDescriptor, TableStatisticsDescriptor,
+    ColumnDescriptor, ColumnId, ColumnStatisticsDescriptor, FullTextIndexDescriptor,
+    FullTextIndexState, HnswIndexDescriptor, HnswIndexState, IndexDescriptor, LogicalType,
+    ObjectId, ObjectKind, OwnedObject, OwnershipCatalog, ReclamationReport, SystemCatalog,
+    SystemCatalogSnapshot, TableDescriptor, TableStatisticsDescriptor, VectorSegmentDescriptor,
+};
+pub use coheryn_fulltext::{
+    open_full_text_segment, publish_full_text_segment, Bm25Parameters, FieldId,
+    FullTextBuildMetadata, FullTextDocument, FullTextError, FullTextField, FullTextIndex,
+    FullTextPersistenceError, FullTextQuery, FullTextSearchReport, FullTextSegment, Posting,
+    PublishedFullTextSegment, SearchMode, TermKey, Token, Tokenizer, TokenizerVersion,
+    UnicodeAlphanumericTokenizer,
 };
 pub use coheryn_heap::{RowMetadata, RowRecord, StoredValue};
+pub use coheryn_hnsw::{
+    HnswBuildMetadata, HnswError, HnswGraph, HnswNode, HnswParameters, HnswSearchReport,
+    PublishedHnswGraph, MAX_SEARCH_EF,
+};
 pub use coheryn_maintenance::{
     MaintenanceCoordinator, MaintenanceError, MaintenanceOptions, MaintenanceReport,
 };
@@ -35,11 +57,12 @@ pub use coheryn_sql::{
     AdministrationCommand, AggregateFunction, AggregateMethod, BatchResult, CancellationToken,
     CardinalityEstimate, ColumnStatistics, ColumnVector, CostComparison, CostEstimate,
     Diagnostic as SqlDiagnostic, ExecutionBudget, ExecutionError, ExecutionMode,
-    FunctionVolatility, IndexEvidence, JoinKind, JoinMethod, LogicalOperator, LogicalOutput,
-    LogicalPlan, NoStatistics, NormalizationReport, NormalizedPlan, NullOrdering, Parameters,
-    PhysicalOperator, PhysicalPlan, PlanCost, PlanningError, QueryResult, RecordBatch, ResultRow,
-    ScalarFunction, ScalarFunctionMetadata, ScalarValue, SortDirection, SortMethod, SqlStage,
-    StatisticsError, StatisticsProvider, TableAccessMethod, TableStatistics, TransactionAction,
+    FunctionVolatility, HybridCandidateStrategy, HybridPlanningEvidence, HybridSearchMethod,
+    IndexEvidence, JoinKind, JoinMethod, LogicalOperator, LogicalOutput, LogicalPlan, NoStatistics,
+    NormalizationReport, NormalizedPlan, NullOrdering, Parameters, PhysicalOperator, PhysicalPlan,
+    PlanCost, PlanningError, QueryResult, RecordBatch, ResultRow, ScalarFunction,
+    ScalarFunctionMetadata, ScalarValue, SortDirection, SortMethod, SqlStage, StatisticsError,
+    StatisticsProvider, TableAccessMethod, TableStatistics, TransactionAction,
 };
 pub use coheryn_table::{TransactionalHeap, TransactionalHeapError, VacuumReport};
 pub use runtime::{
@@ -52,6 +75,12 @@ pub use coheryn_storage::{
     CreateOptions, DatabaseMetadata, FormatVersion, IntegrityReport, PageSize, StorageError,
 };
 pub use coheryn_types::{RowId, Value};
+pub use coheryn_vector::{
+    DenseVector, DistanceMetric, ExactKernel, ExactScanReport, NormalizationPolicy,
+    PublishedVectorRecord, PublishedVectorSegment, ScoredVector, VectorElementType, VectorError,
+    VectorId, VectorRecord, VectorReference, VectorScanError, VectorSegmentError, VectorSpaceId,
+    VectorType,
+};
 
 /// An open embedded Coheryn database.
 ///

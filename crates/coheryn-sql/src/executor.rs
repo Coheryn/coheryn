@@ -1,13 +1,16 @@
 use crate::batch::row_size;
 use crate::{
     physicalize, render_physical_plan, AggregateFunction, BinaryOperator, BoundColumnDefinition,
-    BoundExpression, BoundExpressionKind, BoundOrderKey, JoinKind, JoinMethod, Literal,
-    LogicalOutput, LogicalPlan, NullOrdering, PhysicalOperator, PhysicalPlan, SortDirection,
-    UnaryOperator,
+    BoundExpression, BoundExpressionKind, BoundHybridSearch, BoundOrderKey, JoinKind, JoinMethod,
+    Literal, LogicalOutput, LogicalPlan, NullOrdering, PhysicalOperator, PhysicalPlan,
+    SortDirection, UnaryOperator,
 };
+use coheryn_candidate::AuthorizedCandidateSet;
 use coheryn_catalog::{LogicalType, ObjectId};
+use coheryn_types::RowId;
+use coheryn_vector::VectorReference;
 use std::cmp::Ordering as SortOrdering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -31,6 +34,8 @@ pub enum ScalarValue {
     Text(String),
     /// Arbitrary bytes.
     Blob(Vec<u8>),
+    /// Stable generation-qualified vector record reference.
+    Vector(VectorReference),
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -45,7 +50,7 @@ pub(crate) enum JoinKey {
 
 pub(crate) fn join_key(value: &ScalarValue) -> Option<JoinKey> {
     match value {
-        ScalarValue::Null => None,
+        ScalarValue::Null | ScalarValue::Vector(_) => None,
         ScalarValue::Boolean(value) => Some(JoinKey::Boolean(*value)),
         ScalarValue::Int64(value) => Some(JoinKey::Int64(*value)),
         ScalarValue::UInt64(value) => Some(JoinKey::UInt64(*value)),
@@ -195,6 +200,21 @@ pub trait DirectContext {
         )))
     }
 
+    /// Executes one bound hybrid request over an authorization-certified scope.
+    ///
+    /// # Errors
+    ///
+    /// Returns an execution error when semantic sources are unavailable or the
+    /// context cannot preserve the requested authorization/snapshot boundary.
+    fn hybrid_search(
+        &self,
+        request: &BoundHybridSearch,
+        authorized: &AuthorizedCandidateSet<RowId>,
+    ) -> Result<Vec<DirectRow>, ExecutionError> {
+        let _ = (request, authorized);
+        Err(ExecutionError::UnsupportedOperator)
+    }
+
     /// Inserts one tuple and returns its complete stored representation.
     ///
     /// # Errors
@@ -320,6 +340,7 @@ pub fn execute_physical_direct(
     })
 }
 
+#[allow(clippy::too_many_lines)] // Central exhaustive dispatch is clearer as one authoritative match.
 fn execute_operator(
     operator: &PhysicalOperator,
     context: &dyn DirectContext,
@@ -336,6 +357,15 @@ fn execute_operator(
         PhysicalOperator::Filter { input, predicate } => {
             execute_filter(input, predicate, context, parameters, cancellation)
         }
+        PhysicalOperator::CandidateFilter {
+            input, candidates, ..
+        } => execute_candidate_filter(input, candidates, context, cancellation),
+        PhysicalOperator::HybridSearch {
+            input,
+            request,
+            strategy,
+            ..
+        } => execute_hybrid_search(input, request, *strategy, context, parameters, cancellation),
         PhysicalOperator::Join { .. } => {
             execute_join_operator(operator, context, parameters, cancellation)
         }
@@ -693,6 +723,92 @@ fn execute_filter(
         }
     }
     Ok((output, affected))
+}
+
+fn execute_candidate_filter(
+    input: &PhysicalOperator,
+    candidates: &AuthorizedCandidateSet<RowId>,
+    context: &dyn DirectContext,
+    cancellation: &CancellationToken,
+) -> Result<(Vec<ExecutionRow>, u64), ExecutionError> {
+    let PhysicalOperator::TableScan { table_id, .. } = input else {
+        return Err(ExecutionError::MissingRowIdentity);
+    };
+    let (rows, affected) = execute_scan(*table_id, context)?;
+    let mut output = Vec::with_capacity(rows.len().min(candidates.len()));
+    for row in rows {
+        check_cancelled(cancellation)?;
+        let row_id = row.row_id.ok_or(ExecutionError::MissingRowIdentity)?;
+        let row_id = RowId::new(row_id).ok_or(ExecutionError::MissingRowIdentity)?;
+        if candidates.contains(row_id) {
+            output.push(row);
+        }
+    }
+    Ok((output, affected))
+}
+
+fn execute_hybrid_search(
+    input: &PhysicalOperator,
+    request: &BoundHybridSearch,
+    strategy: crate::HybridCandidateStrategy,
+    context: &dyn DirectContext,
+    parameters: &Parameters,
+    cancellation: &CancellationToken,
+) -> Result<(Vec<ExecutionRow>, u64), ExecutionError> {
+    let rows = execute_hybrid_rows(input, request, strategy, context, parameters, cancellation)?;
+    Ok((
+        rows.into_iter()
+            .map(|row| ExecutionRow {
+                row_id: Some(row.row_id),
+                values: row.values,
+            })
+            .collect(),
+        0,
+    ))
+}
+
+pub(crate) fn execute_hybrid_rows(
+    input: &PhysicalOperator,
+    request: &BoundHybridSearch,
+    strategy: crate::HybridCandidateStrategy,
+    context: &dyn DirectContext,
+    parameters: &Parameters,
+    cancellation: &CancellationToken,
+) -> Result<Vec<DirectRow>, ExecutionError> {
+    if strategy == crate::HybridCandidateStrategy::SemanticFirst {
+        check_cancelled(cancellation)?;
+        let certified =
+            semantic_authorization_scope(input).ok_or(ExecutionError::MissingAuthorizationScope)?;
+        return context.hybrid_search(request, certified);
+    }
+    let certified = authorization_scope(input).ok_or(ExecutionError::MissingAuthorizationScope)?;
+    let (filtered, _) = execute_operator(input, context, parameters, cancellation)?;
+    let visible = filtered
+        .into_iter()
+        .map(|row| row.row_id.ok_or(ExecutionError::MissingRowIdentity))
+        .collect::<Result<HashSet<_>, _>>()?;
+    let authorized = certified.retain(|candidate| visible.contains(&candidate.identity.get()));
+    context.hybrid_search(request, &authorized)
+}
+
+fn semantic_authorization_scope(
+    operator: &PhysicalOperator,
+) -> Option<&AuthorizedCandidateSet<RowId>> {
+    let PhysicalOperator::CandidateFilter {
+        input, candidates, ..
+    } = operator
+    else {
+        return None;
+    };
+    matches!(input.as_ref(), PhysicalOperator::TableScan { .. }).then_some(candidates)
+}
+
+fn authorization_scope(operator: &PhysicalOperator) -> Option<&AuthorizedCandidateSet<RowId>> {
+    match operator {
+        PhysicalOperator::CandidateFilter { candidates, .. } => Some(candidates),
+        PhysicalOperator::Filter { input, .. } => authorization_scope(input),
+        _ => None,
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1905,6 +2021,8 @@ pub enum ExecutionError {
     MissingTransaction,
     /// Administration commands require an autocommit/clean boundary.
     AdministrationInTransaction,
+    /// Semantic retrieval requires an authorization-certified candidate scope.
+    MissingAuthorizationScope,
     /// Runtime value did not match the bound type.
     TypeMismatch,
     /// Authored literal could not be represented.
@@ -1947,6 +2065,12 @@ impl fmt::Display for ExecutionError {
                 write!(
                     formatter,
                     "administration statement cannot run inside a transaction"
+                )
+            }
+            Self::MissingAuthorizationScope => {
+                write!(
+                    formatter,
+                    "hybrid search requires an authorized candidate scope"
                 )
             }
             Self::TypeMismatch => write!(formatter, "runtime value type mismatch"),

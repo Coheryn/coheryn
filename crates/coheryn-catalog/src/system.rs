@@ -1,28 +1,40 @@
 use super::{
     publish_chain, read_snapshot, reclaim_pages, CatalogError, ColumnDescriptor, ColumnId,
-    ColumnStatisticsDescriptor, IndexDescriptor, LogicalType, ObjectId, ObjectKind, OwnedObject,
+    ColumnStatisticsDescriptor, FullTextIndexDescriptor, FullTextIndexState, HnswIndexDescriptor,
+    HnswIndexState, IndexDescriptor, LogicalType, ObjectId, ObjectKind, OwnedObject,
     ReclamationReport, SystemCatalogSnapshot, TableDescriptor, TableStatisticsDescriptor,
+    VectorSegmentDescriptor,
 };
 use coheryn_buffer::BufferPool;
 use coheryn_page::PageId;
 use coheryn_storage::PageStore;
+use coheryn_vector::{
+    DistanceMetric, NormalizationPolicy, VectorElementType, VectorSpaceId, VectorType,
+};
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 
 const SYSTEM_MAGIC: u32 = u32::from_le_bytes(*b"COHS");
-const SYSTEM_VERSION: u16 = 3;
-const PREVIOUS_SYSTEM_VERSION: u16 = 2;
+const SYSTEM_VERSION: u16 = 6;
+const HNSW_SYSTEM_VERSION: u16 = 5;
+const VECTOR_SYSTEM_VERSION: u16 = 4;
+const STATISTICS_SYSTEM_VERSION: u16 = 3;
+const RELATIONAL_SYSTEM_VERSION: u16 = 2;
 const SYSTEM_HEADER_SIZE: usize = 64;
 const OBJECT_HEADER_SIZE: usize = 32;
 const TABLE_HEADER_SIZE: usize = 32;
-const COLUMN_HEADER_SIZE: usize = 24;
+const LEGACY_COLUMN_HEADER_SIZE: usize = 24;
+const COLUMN_HEADER_SIZE: usize = 64;
 const INDEX_HEADER_SIZE: usize = 40;
 const STATISTICS_HEADER_SIZE: usize = 40;
 const COLUMN_STATISTICS_SIZE: usize = 32;
+const VECTOR_SEGMENT_HEADER_SIZE: usize = 80;
+const HNSW_INDEX_HEADER_SIZE: usize = 128;
+const FULL_TEXT_INDEX_HEADER_SIZE: usize = 80;
 const COLUMN_NULLABLE: u16 = 1;
 const INDEX_UNIQUE: u16 = 1;
 
-/// Durable version-3 relational system catalog.
+/// Durable version-6 relational, vector, HNSW, and full-text system catalog.
 pub struct SystemCatalog<S: PageStore> {
     pool: Arc<BufferPool<S>>,
     root: PageId,
@@ -54,7 +66,7 @@ impl<S: PageStore> SystemCatalog<S> {
         })
     }
 
-    /// Opens and fully validates a version-2 or version-3 catalog at `root`.
+    /// Opens and fully validates a version-2 through version-6 catalog.
     ///
     /// # Errors
     ///
@@ -168,21 +180,125 @@ fn reject_catalog_page_ownership(
 }
 
 fn encode_system(snapshot: &SystemCatalogSnapshot) -> Result<Vec<u8>, CatalogError> {
+    encode_system_version(snapshot, SYSTEM_VERSION)
+}
+
+fn encode_system_version(
+    snapshot: &SystemCatalogSnapshot,
+    version: u16,
+) -> Result<Vec<u8>, CatalogError> {
+    if version < VECTOR_SYSTEM_VERSION && !snapshot.vector_segments.is_empty() {
+        return Err(CatalogError::InvalidDescriptor(
+            "legacy catalogs cannot encode vector segments",
+        ));
+    }
+    if version < HNSW_SYSTEM_VERSION && !snapshot.hnsw_indexes.is_empty() {
+        return Err(CatalogError::InvalidDescriptor(
+            "legacy catalogs cannot encode HNSW indexes",
+        ));
+    }
+    if version < SYSTEM_VERSION && !snapshot.full_text_indexes.is_empty() {
+        return Err(CatalogError::InvalidDescriptor(
+            "legacy catalogs cannot encode full-text indexes",
+        ));
+    }
     let mut output = vec![0; SYSTEM_HEADER_SIZE];
     put_u32(&mut output, 0, SYSTEM_MAGIC);
-    put_u16(&mut output, 4, SYSTEM_VERSION);
+    put_u16(&mut output, 4, version);
     put_u64(&mut output, 8, snapshot.generation);
     put_u64(&mut output, 16, snapshot.next_object_id);
     put_u64(&mut output, 24, snapshot.next_column_id);
     put_count(&mut output, 32, snapshot.objects.len())?;
     put_count(&mut output, 36, snapshot.tables.len())?;
     put_count(&mut output, 40, snapshot.indexes.len())?;
-    put_count(&mut output, 44, snapshot.statistics.len())?;
+    if version >= STATISTICS_SYSTEM_VERSION {
+        put_count(&mut output, 44, snapshot.statistics.len())?;
+    }
+    if version >= VECTOR_SYSTEM_VERSION {
+        put_count(&mut output, 48, snapshot.vector_segments.len())?;
+    }
+    if version >= HNSW_SYSTEM_VERSION {
+        put_count(&mut output, 52, snapshot.hnsw_indexes.len())?;
+    }
+    if version >= SYSTEM_VERSION {
+        put_count(&mut output, 56, snapshot.full_text_indexes.len())?;
+    }
     encode_objects(&mut output, &snapshot.objects)?;
-    encode_tables(&mut output, &snapshot.tables)?;
+    encode_tables(&mut output, &snapshot.tables, version)?;
     encode_indexes(&mut output, &snapshot.indexes)?;
-    encode_statistics(&mut output, &snapshot.statistics)?;
+    if version >= STATISTICS_SYSTEM_VERSION {
+        encode_statistics(&mut output, &snapshot.statistics)?;
+    }
+    if version >= VECTOR_SYSTEM_VERSION {
+        encode_vector_segments(&mut output, &snapshot.vector_segments)?;
+    }
+    if version >= HNSW_SYSTEM_VERSION {
+        encode_hnsw_indexes(&mut output, &snapshot.hnsw_indexes)?;
+    }
+    if version >= SYSTEM_VERSION {
+        encode_full_text_indexes(&mut output, &snapshot.full_text_indexes)?;
+    }
     Ok(output)
+}
+
+fn encode_full_text_indexes(
+    output: &mut Vec<u8>,
+    indexes: &[FullTextIndexDescriptor],
+) -> Result<(), CatalogError> {
+    for index in indexes {
+        let start = extend_zeroed(output, FULL_TEXT_INDEX_HEADER_SIZE)?;
+        put_u64(output, start, index.object_id.get());
+        put_u64(output, start + 8, index.table_id.get());
+        put_u64(output, start + 16, index.column_id.get());
+        put_u64(output, start + 24, index.root.0);
+        put_u32(output, start + 32, index.schema_version);
+        put_u16(output, start + 36, index.tokenizer_version.get());
+        output[start + 38] = index.state as u8;
+        put_u64(output, start + 40, index.build_generation);
+        put_u64(output, start + 48, index.applied_commit_sequence);
+    }
+    Ok(())
+}
+
+fn encode_hnsw_indexes(
+    output: &mut Vec<u8>,
+    indexes: &[HnswIndexDescriptor],
+) -> Result<(), CatalogError> {
+    for index in indexes {
+        let start = extend_zeroed(output, HNSW_INDEX_HEADER_SIZE)?;
+        put_u64(output, start, index.object_id.get());
+        put_u64(output, start + 8, index.segment_id.get());
+        put_u64(output, start + 16, index.root.0);
+        put_u64(output, start + 24, index.source_root.0);
+        put_u32(output, start + 32, index.vector_type.dimensions());
+        output[start + 36] = index.vector_type.element_type() as u8;
+        output[start + 37] = index.vector_type.metric() as u8;
+        output[start + 38] = index.vector_type.normalization() as u8;
+        output[start + 39] = index.state as u8;
+        put_u16(output, start + 40, index.m);
+        put_u32(output, start + 44, index.ef_construction);
+        put_u64(output, start + 48, index.build_generation);
+        put_u64(output, start + 56, index.applied_commit_sequence);
+        output[start + 64..start + 96].copy_from_slice(&index.vector_type.space_id().bytes());
+    }
+    Ok(())
+}
+
+fn encode_vector_segments(
+    output: &mut Vec<u8>,
+    segments: &[VectorSegmentDescriptor],
+) -> Result<(), CatalogError> {
+    for segment in segments {
+        let start = extend_zeroed(output, VECTOR_SEGMENT_HEADER_SIZE)?;
+        put_u64(output, start, segment.object_id.get());
+        put_u64(output, start + 8, segment.root.0);
+        put_u32(output, start + 16, segment.vector_type.dimensions());
+        output[start + 20] = segment.vector_type.element_type() as u8;
+        output[start + 21] = segment.vector_type.metric() as u8;
+        output[start + 22] = segment.vector_type.normalization() as u8;
+        output[start + 32..start + 64].copy_from_slice(&segment.vector_type.space_id().bytes());
+    }
+    Ok(())
 }
 
 fn encode_statistics(
@@ -224,7 +340,11 @@ fn encode_objects(output: &mut Vec<u8>, objects: &[OwnedObject]) -> Result<(), C
     Ok(())
 }
 
-fn encode_tables(output: &mut Vec<u8>, tables: &[TableDescriptor]) -> Result<(), CatalogError> {
+fn encode_tables(
+    output: &mut Vec<u8>,
+    tables: &[TableDescriptor],
+    version: u16,
+) -> Result<(), CatalogError> {
     for table in tables {
         let start = extend_zeroed(output, TABLE_HEADER_SIZE)?;
         put_u64(output, start, table.object_id.get());
@@ -234,16 +354,37 @@ fn encode_tables(output: &mut Vec<u8>, tables: &[TableDescriptor]) -> Result<(),
         put_name_length(output, start + 24, &table.name)?;
         output.extend_from_slice(table.name.as_bytes());
         for column in &table.columns {
-            let start = extend_zeroed(output, COLUMN_HEADER_SIZE)?;
+            let column_header_size = if version >= VECTOR_SYSTEM_VERSION {
+                COLUMN_HEADER_SIZE
+            } else {
+                LEGACY_COLUMN_HEADER_SIZE
+            };
+            let start = extend_zeroed(output, column_header_size)?;
             put_u64(output, start, column.column_id.get());
             put_u32(output, start + 8, column.ordinal);
-            put_u16(output, start + 12, column.logical_type as u16);
+            if version < VECTOR_SYSTEM_VERSION
+                && matches!(column.logical_type, LogicalType::Vector(_))
+            {
+                return Err(CatalogError::InvalidDescriptor(
+                    "legacy catalogs cannot encode vector columns",
+                ));
+            }
+            put_u16(output, start + 12, column.logical_type.persistent_tag());
             put_u16(
                 output,
                 start + 14,
                 if column.nullable { COLUMN_NULLABLE } else { 0 },
             );
             put_name_length(output, start + 16, &column.name)?;
+            if version >= VECTOR_SYSTEM_VERSION {
+                if let LogicalType::Vector(vector_type) = column.logical_type {
+                    put_u32(output, start + 20, vector_type.dimensions());
+                    output[start + 24] = vector_type.element_type() as u8;
+                    output[start + 25] = vector_type.metric() as u8;
+                    output[start + 26] = vector_type.normalization() as u8;
+                    output[start + 32..start + 64].copy_from_slice(&vector_type.space_id().bytes());
+                }
+            }
             output.extend_from_slice(column.name.as_bytes());
         }
     }
@@ -276,25 +417,53 @@ fn decode_system(bytes: &[u8]) -> Result<SystemCatalogSnapshot, CatalogError> {
     let header = input.take(SYSTEM_HEADER_SIZE)?;
     let version = read_u16(header, 4);
     if read_u32(header, 0) != SYSTEM_MAGIC
-        || !matches!(version, PREVIOUS_SYSTEM_VERSION | SYSTEM_VERSION)
+        || !matches!(
+            version,
+            RELATIONAL_SYSTEM_VERSION
+                | STATISTICS_SYSTEM_VERSION
+                | VECTOR_SYSTEM_VERSION
+                | HNSW_SYSTEM_VERSION
+                | SYSTEM_VERSION
+        )
         || header[6..8].iter().any(|byte| *byte != 0)
-        || (version == PREVIOUS_SYSTEM_VERSION && header[44..].iter().any(|byte| *byte != 0))
-        || (version == SYSTEM_VERSION && header[48..].iter().any(|byte| *byte != 0))
+        || (version == RELATIONAL_SYSTEM_VERSION && header[44..].iter().any(|byte| *byte != 0))
+        || (version == STATISTICS_SYSTEM_VERSION && header[48..].iter().any(|byte| *byte != 0))
+        || (version == VECTOR_SYSTEM_VERSION && header[52..].iter().any(|byte| *byte != 0))
+        || (version == HNSW_SYSTEM_VERSION && header[56..].iter().any(|byte| *byte != 0))
+        || (version == SYSTEM_VERSION && header[60..].iter().any(|byte| *byte != 0))
     {
         return Err(CatalogError::InvalidHeader);
     }
     let object_count = read_count(header, 32)?;
     let table_count = read_count(header, 36)?;
     let index_count = read_count(header, 40)?;
-    let statistics_count = if version == SYSTEM_VERSION {
+    let statistics_count = if version >= STATISTICS_SYSTEM_VERSION {
         read_count(header, 44)?
     } else {
         0
     };
+    let vector_segment_count = if version >= VECTOR_SYSTEM_VERSION {
+        read_count(header, 48)?
+    } else {
+        0
+    };
+    let hnsw_index_count = if version >= HNSW_SYSTEM_VERSION {
+        read_count(header, 52)?
+    } else {
+        0
+    };
+    let full_text_index_count = if version >= SYSTEM_VERSION {
+        read_count(header, 56)?
+    } else {
+        0
+    };
     let objects = decode_objects(&mut input, object_count)?;
-    let tables = decode_tables(&mut input, table_count)?;
+    let tables = decode_tables(&mut input, table_count, version)?;
     let indexes = decode_indexes(&mut input, index_count)?;
     let statistics = decode_statistics(&mut input, statistics_count)?;
+    let vector_segments = decode_vector_segments(&mut input, vector_segment_count)?;
+    let hnsw_indexes = decode_hnsw_indexes(&mut input, hnsw_index_count)?;
+    let full_text_indexes = decode_full_text_indexes(&mut input, full_text_index_count)?;
     if !input.is_empty() {
         return Err(CatalogError::InvalidLength);
     }
@@ -306,7 +475,163 @@ fn decode_system(bytes: &[u8]) -> Result<SystemCatalogSnapshot, CatalogError> {
         tables,
         indexes,
         statistics,
+        vector_segments,
+        hnsw_indexes,
+        full_text_indexes,
     })
+}
+
+fn decode_full_text_indexes(
+    input: &mut Decoder<'_>,
+    count: usize,
+) -> Result<Vec<FullTextIndexDescriptor>, CatalogError> {
+    let mut indexes = Vec::with_capacity(count);
+    for _ in 0..count {
+        let header = input.take(FULL_TEXT_INDEX_HEADER_SIZE)?;
+        require_zero(&header[39..40])?;
+        require_zero(&header[56..])?;
+        indexes.push(FullTextIndexDescriptor {
+            object_id: ObjectId::new(read_u64(header, 0)).ok_or(CatalogError::ReservedObjectId)?,
+            table_id: ObjectId::new(read_u64(header, 8)).ok_or(CatalogError::ReservedObjectId)?,
+            column_id: super::ColumnId::new(read_u64(header, 16))
+                .ok_or(CatalogError::ReservedColumnId)?,
+            root: PageId(read_u64(header, 24)),
+            schema_version: read_u32(header, 32),
+            tokenizer_version: coheryn_fulltext::TokenizerVersion::new(read_u16(header, 36))
+                .ok_or(CatalogError::InvalidDescriptor(
+                    "invalid full-text tokenizer version",
+                ))?,
+            state: FullTextIndexState::try_from(header[38])?,
+            build_generation: read_u64(header, 40),
+            applied_commit_sequence: read_u64(header, 48),
+        });
+    }
+    Ok(indexes)
+}
+
+fn decode_hnsw_indexes(
+    input: &mut Decoder<'_>,
+    count: usize,
+) -> Result<Vec<HnswIndexDescriptor>, CatalogError> {
+    let mut indexes = Vec::with_capacity(count);
+    for _ in 0..count {
+        let header = input.take(HNSW_INDEX_HEADER_SIZE)?;
+        require_zero(&header[42..44])?;
+        require_zero(&header[96..])?;
+        let element_type = match header[36] {
+            1 => VectorElementType::F32,
+            2 => VectorElementType::F16,
+            3 => VectorElementType::I8,
+            _ => {
+                return Err(CatalogError::InvalidDescriptor(
+                    "invalid HNSW vector element type",
+                ))
+            }
+        };
+        let metric = match header[37] {
+            1 => DistanceMetric::Cosine,
+            2 => DistanceMetric::NegativeDotProduct,
+            3 => DistanceMetric::SquaredEuclidean,
+            _ => {
+                return Err(CatalogError::InvalidDescriptor(
+                    "invalid HNSW vector metric",
+                ))
+            }
+        };
+        let normalization = match header[38] {
+            1 => NormalizationPolicy::Unrestricted,
+            2 => NormalizationPolicy::RequiredUnit,
+            _ => {
+                return Err(CatalogError::InvalidDescriptor(
+                    "invalid HNSW vector normalization",
+                ))
+            }
+        };
+        let space = VectorSpaceId::new(
+            header[64..96]
+                .try_into()
+                .map_err(|_| CatalogError::InvalidDescriptor("invalid HNSW vector space"))?,
+        )
+        .ok_or(CatalogError::InvalidDescriptor(
+            "reserved HNSW vector space",
+        ))?;
+        indexes.push(HnswIndexDescriptor {
+            object_id: ObjectId::new(read_u64(header, 0)).ok_or(CatalogError::ReservedObjectId)?,
+            segment_id: ObjectId::new(read_u64(header, 8)).ok_or(CatalogError::ReservedObjectId)?,
+            root: PageId(read_u64(header, 16)),
+            source_root: PageId(read_u64(header, 24)),
+            vector_type: VectorType::new(
+                element_type,
+                read_u32(header, 32),
+                metric,
+                normalization,
+                space,
+            )
+            .map_err(|_| CatalogError::InvalidDescriptor("invalid HNSW vector dimensions"))?,
+            state: HnswIndexState::try_from(header[39])?,
+            m: read_u16(header, 40),
+            ef_construction: read_u32(header, 44),
+            build_generation: read_u64(header, 48),
+            applied_commit_sequence: read_u64(header, 56),
+        });
+    }
+    Ok(indexes)
+}
+
+fn decode_vector_segments(
+    input: &mut Decoder<'_>,
+    count: usize,
+) -> Result<Vec<VectorSegmentDescriptor>, CatalogError> {
+    let mut segments = Vec::with_capacity(count);
+    for _ in 0..count {
+        let header = input.take(VECTOR_SEGMENT_HEADER_SIZE)?;
+        require_zero(&header[23..32])?;
+        require_zero(&header[64..80])?;
+        let element_type = match header[20] {
+            1 => VectorElementType::F32,
+            2 => VectorElementType::F16,
+            3 => VectorElementType::I8,
+            _ => {
+                return Err(CatalogError::InvalidDescriptor(
+                    "invalid vector element type",
+                ))
+            }
+        };
+        let metric = match header[21] {
+            1 => DistanceMetric::Cosine,
+            2 => DistanceMetric::NegativeDotProduct,
+            3 => DistanceMetric::SquaredEuclidean,
+            _ => return Err(CatalogError::InvalidDescriptor("invalid vector metric")),
+        };
+        let normalization = match header[22] {
+            1 => NormalizationPolicy::Unrestricted,
+            2 => NormalizationPolicy::RequiredUnit,
+            _ => {
+                return Err(CatalogError::InvalidDescriptor(
+                    "invalid vector normalization",
+                ))
+            }
+        };
+        let space = VectorSpaceId::new(
+            header[32..64]
+                .try_into()
+                .map_err(|_| CatalogError::InvalidDescriptor("invalid vector space"))?,
+        )
+        .ok_or(CatalogError::InvalidDescriptor("reserved vector space"))?;
+        segments.push(VectorSegmentDescriptor {
+            object_id: ObjectId::new(read_u64(header, 0)).ok_or(CatalogError::ReservedObjectId)?,
+            root: PageId(read_u64(header, 8)),
+            vector_type: VectorType::new(
+                element_type,
+                read_u32(header, 16),
+                metric,
+                normalization,
+                space,
+            )
+            .map_err(|_| CatalogError::InvalidDescriptor("invalid vector dimensions"))?,
+        });
+    }
+    Ok(segments)
 }
 
 fn decode_statistics(
@@ -365,6 +690,7 @@ fn decode_objects(input: &mut Decoder<'_>, count: usize) -> Result<Vec<OwnedObje
 fn decode_tables(
     input: &mut Decoder<'_>,
     count: usize,
+    version: u16,
 ) -> Result<Vec<TableDescriptor>, CatalogError> {
     let mut tables = Vec::with_capacity(count);
     for _ in 0..count {
@@ -374,7 +700,7 @@ fn decode_tables(
         let name = input.name(read_u16(header, 24))?;
         let mut columns = Vec::with_capacity(column_count);
         for _ in 0..column_count {
-            columns.push(decode_column(input)?);
+            columns.push(decode_column(input, version)?);
         }
         tables.push(TableDescriptor {
             object_id: ObjectId::new(read_u64(header, 0)).ok_or(CatalogError::ReservedObjectId)?,
@@ -387,18 +713,69 @@ fn decode_tables(
     Ok(tables)
 }
 
-fn decode_column(input: &mut Decoder<'_>) -> Result<ColumnDescriptor, CatalogError> {
-    let header = input.take(COLUMN_HEADER_SIZE)?;
-    require_zero(&header[18..24])?;
+fn decode_column(input: &mut Decoder<'_>, version: u16) -> Result<ColumnDescriptor, CatalogError> {
+    let header = if version >= VECTOR_SYSTEM_VERSION {
+        input.take(COLUMN_HEADER_SIZE)?
+    } else {
+        input.take(LEGACY_COLUMN_HEADER_SIZE)?
+    };
     let flags = read_u16(header, 14);
     if flags & !COLUMN_NULLABLE != 0 {
         return Err(CatalogError::InvalidReservedBytes);
     }
+    let tag = read_u16(header, 12);
+    let logical_type = if tag == 7 && version >= VECTOR_SYSTEM_VERSION {
+        require_zero(&header[18..20])?;
+        require_zero(&header[27..32])?;
+        let space: [u8; 32] = header[32..64]
+            .try_into()
+            .map_err(|_| CatalogError::InvalidDescriptor("invalid vector metadata"))?;
+        let element_type = match header[24] {
+            1 => VectorElementType::F32,
+            2 => VectorElementType::F16,
+            3 => VectorElementType::I8,
+            _ => {
+                return Err(CatalogError::InvalidDescriptor(
+                    "invalid vector element type",
+                ))
+            }
+        };
+        let metric = match header[25] {
+            1 => DistanceMetric::Cosine,
+            2 => DistanceMetric::NegativeDotProduct,
+            3 => DistanceMetric::SquaredEuclidean,
+            _ => return Err(CatalogError::InvalidDescriptor("invalid vector metric")),
+        };
+        let normalization = match header[26] {
+            1 => NormalizationPolicy::Unrestricted,
+            2 => NormalizationPolicy::RequiredUnit,
+            _ => {
+                return Err(CatalogError::InvalidDescriptor(
+                    "invalid vector normalization",
+                ))
+            }
+        };
+        let space_id = VectorSpaceId::new(space)
+            .ok_or(CatalogError::InvalidDescriptor("reserved vector space"))?;
+        LogicalType::Vector(
+            VectorType::new(
+                element_type,
+                read_u32(header, 20),
+                metric,
+                normalization,
+                space_id,
+            )
+            .map_err(|_| CatalogError::InvalidDescriptor("invalid vector dimensions"))?,
+        )
+    } else {
+        require_zero(&header[18..])?;
+        LogicalType::try_from(tag)?
+    };
     Ok(ColumnDescriptor {
         column_id: ColumnId::new(read_u64(header, 0)).ok_or(CatalogError::ReservedColumnId)?,
         ordinal: read_u32(header, 8),
         name: input.name(read_u16(header, 16))?,
-        logical_type: LogicalType::try_from(read_u16(header, 12))?,
+        logical_type,
         nullable: flags & COLUMN_NULLABLE != 0,
     })
 }
@@ -580,6 +957,9 @@ mod tests {
             }],
             indexes: Vec::new(),
             statistics: Vec::new(),
+            vector_segments: Vec::new(),
+            hnsw_indexes: Vec::new(),
+            full_text_indexes: Vec::new(),
         }
     }
 
@@ -636,9 +1016,116 @@ mod tests {
         assert_eq!(decode_system(&encoded).unwrap(), expected);
 
         let previous = snapshot(PageId(20), PageId(21), 1);
-        let mut encoded = encode_system(&previous).unwrap();
-        put_u16(&mut encoded, 4, PREVIOUS_SYSTEM_VERSION);
-        encoded[44..48].fill(0);
-        assert_eq!(decode_system(&encoded).unwrap(), previous);
+        for version in [RELATIONAL_SYSTEM_VERSION, STATISTICS_SYSTEM_VERSION] {
+            let encoded = encode_system_version(&previous, version).unwrap();
+            assert_eq!(decode_system(&encoded).unwrap(), previous);
+        }
+    }
+
+    #[test]
+    fn vector_column_metadata_round_trips_from_version_four_forward() {
+        let mut expected = snapshot(PageId(20), PageId(21), 1);
+        let vector_type = VectorType::new(
+            VectorElementType::F16,
+            768,
+            DistanceMetric::Cosine,
+            NormalizationPolicy::RequiredUnit,
+            VectorSpaceId::new([7; 32]).unwrap(),
+        )
+        .unwrap();
+        expected.tables[0].columns[0].logical_type = LogicalType::Vector(vector_type);
+        let encoded = encode_system(&expected).unwrap();
+        assert_eq!(decode_system(&encoded).unwrap(), expected);
+        let encoded = encode_system_version(&expected, VECTOR_SYSTEM_VERSION).unwrap();
+        assert_eq!(decode_system(&encoded).unwrap(), expected);
+        assert!(matches!(
+            encode_system_version(&expected, STATISTICS_SYSTEM_VERSION),
+            Err(CatalogError::InvalidDescriptor(_))
+        ));
+    }
+
+    #[test]
+    fn hnsw_metadata_round_trips_from_version_five() {
+        let mut expected = snapshot(PageId(20), PageId(21), 1);
+        let segment_id = ObjectId::new(2).unwrap();
+        let index_id = ObjectId::new(3).unwrap();
+        let vector_type = VectorType::new(
+            VectorElementType::F32,
+            384,
+            DistanceMetric::Cosine,
+            NormalizationPolicy::Unrestricted,
+            VectorSpaceId::new([9; 32]).unwrap(),
+        )
+        .unwrap();
+        expected.next_object_id = 4;
+        expected.objects.extend([
+            OwnedObject {
+                object_id: segment_id,
+                kind: ObjectKind::VectorSegment,
+                root: PageId(30),
+                pages: vec![PageId(30)],
+            },
+            OwnedObject {
+                object_id: index_id,
+                kind: ObjectKind::HnswIndex,
+                root: PageId(40),
+                pages: vec![PageId(40), PageId(41)],
+            },
+        ]);
+        expected.vector_segments.push(VectorSegmentDescriptor {
+            object_id: segment_id,
+            root: PageId(30),
+            vector_type,
+        });
+        expected.hnsw_indexes.push(HnswIndexDescriptor {
+            object_id: index_id,
+            segment_id,
+            root: PageId(40),
+            source_root: PageId(30),
+            vector_type,
+            m: 16,
+            ef_construction: 200,
+            build_generation: 1,
+            applied_commit_sequence: 0,
+            state: HnswIndexState::Current,
+        });
+        let encoded = encode_system(&expected).unwrap();
+        assert_eq!(decode_system(&encoded).unwrap(), expected);
+        let encoded = encode_system_version(&expected, HNSW_SYSTEM_VERSION).unwrap();
+        assert_eq!(decode_system(&encoded).unwrap(), expected);
+        assert!(matches!(
+            encode_system_version(&expected, VECTOR_SYSTEM_VERSION),
+            Err(CatalogError::InvalidDescriptor(_))
+        ));
+    }
+
+    #[test]
+    fn full_text_metadata_round_trips_only_in_version_six() {
+        let mut expected = snapshot(PageId(20), PageId(21), 1);
+        let index_id = ObjectId::new(2).unwrap();
+        expected.next_object_id = 3;
+        expected.objects.push(OwnedObject {
+            object_id: index_id,
+            kind: ObjectKind::FullTextIndex,
+            root: PageId(30),
+            pages: vec![PageId(30), PageId(31)],
+        });
+        expected.full_text_indexes.push(FullTextIndexDescriptor {
+            object_id: index_id,
+            table_id: ObjectId::new(1).unwrap(),
+            column_id: ColumnId::new(1).unwrap(),
+            root: PageId(30),
+            schema_version: 1,
+            tokenizer_version: coheryn_fulltext::TokenizerVersion::UNICODE_ALPHANUMERIC_V1,
+            build_generation: 2,
+            applied_commit_sequence: 7,
+            state: FullTextIndexState::Current,
+        });
+        let encoded = encode_system(&expected).unwrap();
+        assert_eq!(decode_system(&encoded).unwrap(), expected);
+        assert!(matches!(
+            encode_system_version(&expected, HNSW_SYSTEM_VERSION),
+            Err(CatalogError::InvalidDescriptor(_))
+        ));
     }
 }

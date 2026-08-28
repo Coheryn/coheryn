@@ -1,10 +1,10 @@
 use crate::{
     tokenize, Assignment, BinaryOperator, ColumnDefinition, CreateIndexStatement,
     CreateTableStatement, DeleteStatement, Diagnostic, DropIndexStatement, DropTableStatement,
-    ExplainStatement, Expression, ExpressionKind, InsertStatement, JoinClause, JoinKind, Keyword,
-    Literal, NullOrdering, Operator, OrderByItem, ReindexStatement, SelectItem, SelectStatement,
-    SortDirection, Spanned, SqlIdentifier, Statement, StatementKind, TableReference, Token,
-    TokenKind, UnaryOperator, UpdateStatement,
+    ExplainStatement, Expression, ExpressionKind, HybridSearchClause, InsertStatement, JoinClause,
+    JoinKind, Keyword, Literal, NullOrdering, Operator, OrderByItem, ReindexStatement, SelectItem,
+    SelectStatement, SortDirection, Spanned, SqlIdentifier, Statement, StatementKind,
+    TableReference, Token, TokenKind, UnaryOperator, UpdateStatement,
 };
 
 /// Parses exactly one SQL statement into the Coheryn-owned AST.
@@ -154,6 +154,11 @@ impl Parser {
                 "JOIN requires a FROM input",
             ));
         }
+        let hybrid_search = if self.consume_keyword(Keyword::Search) {
+            Some(self.hybrid_search_clause()?)
+        } else {
+            None
+        };
         let filter = if self.consume_keyword(Keyword::Where) {
             Some(self.expression(0)?)
         } else {
@@ -193,6 +198,7 @@ impl Parser {
                 projection,
                 from,
                 joins,
+                hybrid_search,
                 filter,
                 group_by,
                 having,
@@ -202,6 +208,119 @@ impl Parser {
             }),
             span: start.cover(end),
         })
+    }
+
+    fn hybrid_search_clause(&mut self) -> Result<HybridSearchClause, Diagnostic> {
+        let start = self.previous_span();
+        self.expect_keyword(Keyword::Hybrid)?;
+        self.expect(&TokenKind::LeftParen, "'('")?;
+        self.expect_named("TEXT_COLUMN")?;
+        self.expect(&TokenKind::Operator(Operator::Equal), "'='")?;
+        let text_column = self.identifier()?;
+        self.expect(&TokenKind::Comma, "','")?;
+        self.expect_named("VECTOR_COLUMN")?;
+        self.expect(&TokenKind::Operator(Operator::Equal), "'='")?;
+        let vector_column = self.identifier()?;
+        self.expect(&TokenKind::Comma, "','")?;
+        self.expect_named("TEXT_QUERY")?;
+        self.expect(&TokenKind::Operator(Operator::Equal), "'='")?;
+        let text_query = self.string_value()?;
+        self.expect(&TokenKind::Comma, "','")?;
+        self.expect_named("VECTOR_QUERY")?;
+        self.expect(&TokenKind::Operator(Operator::Equal), "'='")?;
+        self.expect(&TokenKind::LeftParen, "'('")?;
+        let mut vector_query = Vec::new();
+        loop {
+            vector_query.push(self.signed_number()?);
+            if !self.consume(&TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RightParen, "')'")?;
+        self.expect(&TokenKind::Comma, "','")?;
+        self.expect_named("TEXT_WEIGHT")?;
+        self.expect(&TokenKind::Operator(Operator::Equal), "'='")?;
+        let text_weight = self.signed_number()?;
+        self.expect(&TokenKind::Comma, "','")?;
+        self.expect_named("VECTOR_WEIGHT")?;
+        self.expect(&TokenKind::Operator(Operator::Equal), "'='")?;
+        let vector_weight = self.signed_number()?;
+        self.expect(&TokenKind::Comma, "','")?;
+        self.expect_named("CANDIDATE_DEPTH")?;
+        self.expect(&TokenKind::Operator(Operator::Equal), "'='")?;
+        let candidate_depth = self.signed_number()?;
+        self.expect(&TokenKind::Comma, "','")?;
+        self.expect_named("EF_SEARCH")?;
+        self.expect(&TokenKind::Operator(Operator::Equal), "'='")?;
+        let ef_search = self.signed_number()?;
+        self.expect(&TokenKind::Comma, "','")?;
+        self.expect_named("RANK_CONSTANT")?;
+        self.expect(&TokenKind::Operator(Operator::Equal), "'='")?;
+        let rank_constant = self.signed_number()?;
+        let end = self.expect(&TokenKind::RightParen, "')'")?.span;
+        Ok(HybridSearchClause {
+            text_column,
+            vector_column,
+            text_query,
+            vector_query,
+            text_weight,
+            vector_weight,
+            candidate_depth,
+            ef_search,
+            rank_constant,
+            span: start.cover(end),
+        })
+    }
+
+    fn expect_named(&mut self, expected: &str) -> Result<(), Diagnostic> {
+        let identifier = self.identifier()?;
+        if !identifier.value.quoted && identifier.value.value.eq_ignore_ascii_case(expected) {
+            Ok(())
+        } else {
+            Err(Diagnostic::parse(
+                "SQL0101",
+                identifier.span,
+                format!("expected {expected}"),
+            ))
+        }
+    }
+
+    fn string_value(&mut self) -> Result<Spanned<String>, Diagnostic> {
+        let token = self.advance().clone();
+        match token.kind {
+            TokenKind::String(value) => Ok(Spanned::new(value, token.span)),
+            _ => Err(Diagnostic::parse(
+                "SQL0101",
+                token.span,
+                "expected string literal",
+            )),
+        }
+    }
+
+    fn signed_number(&mut self) -> Result<Spanned<String>, Diagnostic> {
+        let sign = match self.current().kind {
+            TokenKind::Operator(Operator::Plus) => {
+                let span = self.advance().span;
+                Some(("", span))
+            }
+            TokenKind::Operator(Operator::Minus) => {
+                let span = self.advance().span;
+                Some(("-", span))
+            }
+            _ => None,
+        };
+        let token = self.advance().clone();
+        let TokenKind::Number(number) = token.kind else {
+            return Err(Diagnostic::parse(
+                "SQL0101",
+                token.span,
+                "expected numeric literal",
+            ));
+        };
+        let (prefix, span) = sign.map_or(("", token.span), |(prefix, span)| {
+            (prefix, span.cover(token.span))
+        });
+        Ok(Spanned::new(format!("{prefix}{number}"), span))
     }
 
     fn join_kind(&mut self) -> Result<Option<(JoinKind, crate::Span)>, Diagnostic> {
@@ -876,6 +995,35 @@ mod tests {
         assert_eq!(select.order_by[1].null_ordering, NullOrdering::Last);
         assert!(select.limit.is_some());
         assert!(select.offset.is_some());
+    }
+
+    #[test]
+    fn parses_explicit_bounded_hybrid_search_clause() {
+        let statement = parse(
+            "SELECT body FROM documents SEARCH HYBRID (\
+             TEXT_COLUMN = body, VECTOR_COLUMN = embedding, TEXT_QUERY = 'alpha', \
+             VECTOR_QUERY = (0.1, -0.2), TEXT_WEIGHT = 0.4, VECTOR_WEIGHT = 0.6, \
+             CANDIDATE_DEPTH = 20, EF_SEARCH = 64, RANK_CONSTANT = 60) \
+             WHERE body IS NOT NULL LIMIT 5",
+        )
+        .unwrap();
+        let StatementKind::Select(select) = statement.kind else {
+            panic!("expected SELECT");
+        };
+        let hybrid = select.hybrid_search.unwrap();
+        assert_eq!(hybrid.text_column.value.value, "body");
+        assert_eq!(hybrid.vector_column.value.value, "embedding");
+        assert_eq!(hybrid.text_query.value, "alpha");
+        assert_eq!(
+            hybrid
+                .vector_query
+                .iter()
+                .map(|value| value.value.as_str())
+                .collect::<Vec<_>>(),
+            vec!["0.1", "-0.2"]
+        );
+        assert!(select.filter.is_some());
+        assert!(select.limit.is_some());
     }
 
     #[test]

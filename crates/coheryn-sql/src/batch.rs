@@ -1,13 +1,15 @@
 use crate::executor::{
-    aggregate_rows, compare_sort_rows, evaluate, evaluate_count, evaluate_many, join_key,
-    join_key_size, validate_sort_row, JoinKey,
+    aggregate_rows, compare_sort_rows, evaluate, evaluate_count, evaluate_many,
+    execute_hybrid_rows, join_key, join_key_size, validate_sort_row, JoinKey,
 };
 use crate::{
-    execute_physical_direct, physicalize, BoundExpression, CancellationToken, DirectContext,
-    ExecutionError, JoinKind, JoinMethod, LogicalOutput, LogicalPlan, Parameters, PhysicalOperator,
-    PhysicalPlan, ResultRow, ScalarValue,
+    execute_physical_direct, physicalize, BoundExpression, BoundHybridSearch, CancellationToken,
+    DirectContext, ExecutionError, JoinKind, JoinMethod, LogicalOutput, LogicalPlan, Parameters,
+    PhysicalOperator, PhysicalPlan, ResultRow, ScalarValue,
 };
+use coheryn_candidate::AuthorizedCandidateSet;
 use coheryn_catalog::ObjectId;
+use coheryn_types::RowId;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -236,6 +238,7 @@ pub fn execute_physical_batch<'a>(
     })
 }
 
+#[allow(clippy::too_many_lines)] // Central exhaustive stream dispatch stays visibly authoritative.
 fn build_stream<'a>(
     operator: &PhysicalOperator,
     context: &Arc<dyn DirectContext + 'a>,
@@ -264,6 +267,20 @@ fn build_stream<'a>(
                 parameters: parameters.clone(),
             })
         }
+        PhysicalOperator::CandidateFilter {
+            input, candidates, ..
+        } => {
+            let Some(stream) = build_candidate_stream(input, candidates, context) else {
+                return Ok(None);
+            };
+            stream
+        }
+        PhysicalOperator::HybridSearch {
+            input,
+            request,
+            strategy,
+            ..
+        } => build_hybrid_stream(input, request, *strategy, context, parameters, budget),
         PhysicalOperator::Join { .. } => {
             return build_join_operator(operator, context, parameters, budget);
         }
@@ -332,6 +349,42 @@ fn build_stream<'a>(
         _ => return Ok(None),
     };
     Ok(Some(source))
+}
+
+fn build_hybrid_stream<'a>(
+    input: &PhysicalOperator,
+    request: &BoundHybridSearch,
+    strategy: crate::HybridCandidateStrategy,
+    context: &Arc<dyn DirectContext + 'a>,
+    parameters: &Parameters,
+    budget: ExecutionBudget,
+) -> Box<dyn RowStream + 'a> {
+    Box::new(HybridStream {
+        input: input.clone(),
+        request: request.clone(),
+        strategy,
+        context: Arc::clone(context),
+        parameters: parameters.clone(),
+        rows: None,
+        max_memory_bytes: budget.max_memory_bytes,
+    })
+}
+
+fn build_candidate_stream<'a>(
+    input: &PhysicalOperator,
+    candidates: &AuthorizedCandidateSet<RowId>,
+    context: &Arc<dyn DirectContext + 'a>,
+) -> Option<Box<dyn RowStream + 'a>> {
+    let PhysicalOperator::TableScan { table_id, .. } = input else {
+        return None;
+    };
+    Some(Box::new(CandidateScanStream {
+        context: Arc::clone(context),
+        table_id: *table_id,
+        after: None,
+        exhausted: false,
+        candidates: candidates.clone(),
+    }))
 }
 
 fn build_join_operator<'a>(
@@ -502,6 +555,38 @@ struct ScanStream<'a> {
     table_id: ObjectId,
     after: Option<u64>,
     exhausted: bool,
+}
+
+struct CandidateScanStream<'a> {
+    context: Arc<dyn DirectContext + 'a>,
+    table_id: ObjectId,
+    after: Option<u64>,
+    exhausted: bool,
+    candidates: AuthorizedCandidateSet<RowId>,
+}
+
+impl RowStream for CandidateScanStream<'_> {
+    fn next_row(
+        &mut self,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<ResultRow>, ExecutionError> {
+        while !self.exhausted {
+            if cancellation.is_cancelled() {
+                return Err(ExecutionError::Cancelled);
+            }
+            let mut rows = self.context.scan_after(self.table_id, self.after, 1)?;
+            let Some(row) = rows.pop() else {
+                self.exhausted = true;
+                return Ok(None);
+            };
+            self.after = Some(row.row_id);
+            let row_id = RowId::new(row.row_id).ok_or(ExecutionError::MissingRowIdentity)?;
+            if self.candidates.contains(row_id) {
+                return Ok(Some(ResultRow { values: row.values }));
+            }
+        }
+        Ok(None)
+    }
 }
 
 impl RowStream for ScanStream<'_> {
@@ -944,6 +1029,47 @@ struct AggregateStream<'a> {
     max_memory_bytes: usize,
 }
 
+struct HybridStream<'a> {
+    input: PhysicalOperator,
+    request: BoundHybridSearch,
+    strategy: crate::HybridCandidateStrategy,
+    context: Arc<dyn DirectContext + 'a>,
+    parameters: Parameters,
+    rows: Option<std::vec::IntoIter<ResultRow>>,
+    max_memory_bytes: usize,
+}
+
+impl RowStream for HybridStream<'_> {
+    fn next_row(
+        &mut self,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<ResultRow>, ExecutionError> {
+        if self.rows.is_none() {
+            let rows = execute_hybrid_rows(
+                &self.input,
+                &self.request,
+                self.strategy,
+                self.context.as_ref(),
+                &self.parameters,
+                cancellation,
+            )?
+            .into_iter()
+            .map(|row| ResultRow { values: row.values })
+            .collect::<Vec<_>>();
+            let retained = rows.iter().try_fold(0_usize, |total, row| {
+                total
+                    .checked_add(row_size(row)?)
+                    .ok_or(ExecutionError::ResourceLimitExceeded)
+            })?;
+            if retained > self.max_memory_bytes {
+                return Err(ExecutionError::ResourceLimitExceeded);
+            }
+            self.rows = Some(rows.into_iter());
+        }
+        Ok(self.rows.as_mut().and_then(Iterator::next))
+    }
+}
+
 impl RowStream for AggregateStream<'_> {
     fn next_row(
         &mut self,
@@ -1073,6 +1199,7 @@ pub(crate) fn row_size(row: &ResultRow) -> Result<usize, ExecutionError> {
             ScalarValue::Int64(_) | ScalarValue::UInt64(_) | ScalarValue::Float64(_) => 8,
             ScalarValue::Text(value) => value.len(),
             ScalarValue::Blob(value) => value.len(),
+            ScalarValue::Vector(_) => std::mem::size_of::<coheryn_vector::VectorReference>(),
         };
         total
             .checked_add(std::mem::size_of::<ScalarValue>())
@@ -1085,8 +1212,10 @@ pub(crate) fn row_size(row: &ResultRow) -> Result<usize, ExecutionError> {
 mod tests {
     use super::*;
     use crate::{
-        bind, execute_direct, lower, parse, BoundColumnDefinition, BoundTargetColumn, DirectRow,
+        bind, execute_direct, lower, parse, physicalize, render_physical_plan,
+        BoundColumnDefinition, BoundTargetColumn, CardinalityEstimate, DirectRow, LogicalOperator,
     };
+    use coheryn_candidate::{Candidate, CandidateEvidence, CandidateSet};
     use coheryn_catalog::{
         ColumnDescriptor, ColumnId, LogicalType, ObjectKind, OwnedObject, SystemCatalogSnapshot,
         TableDescriptor,
@@ -1179,6 +1308,107 @@ mod tests {
                 "{sql}"
             );
         }
+    }
+
+    #[test]
+    fn authorized_candidates_match_direct_and_bounded_batch_execution() {
+        let catalog = corpus_catalog();
+        let table_id = catalog.tables[0].object_id;
+        let context = corpus_context(table_id);
+        let mut plan = lower(&bind(&parse("SELECT * FROM corpus").unwrap(), &catalog).unwrap());
+        let candidates = CandidateSet::new(vec![
+            Candidate::new(RowId::new(2).unwrap(), CandidateEvidence::HNSW),
+            Candidate::new(RowId::new(1).unwrap(), CandidateEvidence::BTREE),
+        ])
+        .unwrap()
+        .authorize(17, |_| true)
+        .unwrap();
+        let LogicalOperator::Project { input, .. } = &mut plan.root else {
+            panic!("SELECT * must preserve its scan below projection");
+        };
+        let scan = std::mem::replace(
+            input,
+            Box::new(LogicalOperator::Values { rows: Vec::new() }),
+        );
+        *input = Box::new(LogicalOperator::CandidateFilter {
+            input: scan,
+            candidates,
+        });
+
+        let physical = physicalize(&plan);
+        assert_eq!(physical.estimated_rows, CardinalityEstimate::Known(2));
+        let cancellation = CancellationToken::default();
+        let direct = execute_physical_direct(
+            &physical,
+            context.as_ref(),
+            &Parameters::default(),
+            &cancellation,
+        )
+        .unwrap();
+        let mut batch = execute_physical_batch(
+            &physical,
+            &context,
+            &Parameters::default(),
+            &cancellation,
+            ExecutionBudget {
+                max_memory_bytes: 4096,
+                target_batch_bytes: 64,
+                max_batch_rows: 1,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(collect_rows(&mut batch, &cancellation), direct.rows);
+        assert_eq!(direct.rows.len(), 2);
+        let explanation = render_physical_plan(&physical);
+        assert!(explanation.iter().any(|row| {
+            row.detail.contains("CandidateFilter method=BinarySearch")
+                && row.detail.contains("candidates=2")
+                && row.detail.contains("policy_generation=17")
+        }));
+    }
+
+    #[test]
+    fn candidate_filter_fails_closed_without_row_identity() {
+        let candidates = CandidateSet::new(vec![Candidate::new(
+            RowId::new(1).unwrap(),
+            CandidateEvidence::SECURITY_POLICY,
+        )])
+        .unwrap()
+        .authorize(3, |_| true)
+        .unwrap();
+        let physical = PhysicalPlan {
+            catalog_generation: 0,
+            dependencies: Vec::new(),
+            root: PhysicalOperator::CandidateFilter {
+                input: Box::new(PhysicalOperator::Values { rows: vec![vec![]] }),
+                evidence: crate::CandidateCostEvidence {
+                    candidate_count: 1,
+                    policy_generation: 3,
+                },
+                method: crate::CandidateFilterMethod::BinarySearch,
+                candidates,
+            },
+            output: Vec::new(),
+            execution_mode: crate::ExecutionMode::Direct,
+            estimated_rows: crate::CardinalityEstimate::Known(1),
+            costs: crate::CostComparison {
+                direct: crate::CostEstimate::Unknown,
+                batch: crate::CostEstimate::Unknown,
+            },
+            normalization: crate::NormalizationReport::default(),
+        };
+        let catalog = corpus_catalog();
+        let context = corpus_context(catalog.tables[0].object_id);
+        assert_eq!(
+            execute_physical_direct(
+                &physical,
+                context.as_ref(),
+                &Parameters::default(),
+                &CancellationToken::default(),
+            ),
+            Err(ExecutionError::MissingRowIdentity)
+        );
     }
 
     #[test]
@@ -1352,6 +1582,9 @@ mod tests {
             }],
             indexes: Vec::new(),
             statistics: Vec::new(),
+            vector_segments: Vec::new(),
+            hnsw_indexes: Vec::new(),
+            full_text_indexes: Vec::new(),
         }
     }
 }

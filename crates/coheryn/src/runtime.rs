@@ -1,11 +1,26 @@
 use coheryn_btree::{BPlusTree, BTreeError};
 use coheryn_buffer::{BufferError, BufferPool};
+use coheryn_candidate::{
+    reciprocal_rank_fusion, AuthorizedCandidateSet, Candidate, CandidateEvidence,
+    CandidateMapError, CandidateScore, CandidateSet, CandidateSetError, RankedCandidateSource,
+    FULL_TEXT_RANK_SOURCE, MAX_CANDIDATES, VECTOR_DISTANCE_CHANNEL, VECTOR_RANK_SOURCE,
+};
 use coheryn_catalog::{
-    CatalogError, ColumnDescriptor, ColumnId, ColumnStatisticsDescriptor, IndexDescriptor,
-    LogicalType, ObjectId, ObjectKind, OwnedObject, OwnershipCatalog, SystemCatalog,
-    SystemCatalogSnapshot, TableDescriptor, TableStatisticsDescriptor,
+    CatalogError, ColumnDescriptor, ColumnId, ColumnStatisticsDescriptor, FullTextIndexDescriptor,
+    FullTextIndexState, HnswIndexDescriptor, HnswIndexState, IndexDescriptor, LogicalType,
+    ObjectId, ObjectKind, OwnedObject, OwnershipCatalog, SystemCatalog, SystemCatalogSnapshot,
+    TableDescriptor, TableStatisticsDescriptor, VectorSegmentDescriptor,
+};
+use coheryn_fulltext::{
+    open_full_text_segment, publish_full_text_segment, Bm25Parameters, FieldId,
+    FullTextBuildMetadata, FullTextDocument, FullTextError, FullTextField, FullTextIndex,
+    FullTextPersistenceError, FullTextQuery, FullTextSegment, SearchMode,
 };
 use coheryn_heap::{RowMetadata, StoredValue};
+use coheryn_hnsw::{
+    build_graph, open_graph, publish_graph, search_graph, HnswBuildMetadata, HnswError, HnswGraph,
+    HnswParameters, MAX_SEARCH_EF,
+};
 use coheryn_maintenance::{
     MaintenanceCoordinator, MaintenanceError, MaintenanceOptions, MaintenanceReport,
 };
@@ -17,16 +32,22 @@ use coheryn_page::PageId;
 use coheryn_sql::{
     bind, execute_batch as execute_adaptive_batch, execute_direct, execute_physical_batch,
     execute_physical_direct, lower, parse, physicalize_with_statistics, AdministrationCommand,
-    BatchResult, BoundColumnDefinition, BoundTargetColumn, CancellationToken, CardinalityEstimate,
-    ColumnStatistics, Diagnostic, DirectContext, DirectIndexDefinition, DirectRow, ExecutionBudget,
-    ExecutionError, ExecutionMode, IndexEvidence, LogicalPlan, Parameters, PhysicalPlan,
-    PlanningError, QueryResult, ScalarValue, StatisticsError, StatisticsProvider, TableStatistics,
+    BatchResult, BoundColumnDefinition, BoundHybridSearch, BoundTargetColumn, CancellationToken,
+    CardinalityEstimate, ColumnStatistics, Diagnostic, DirectContext, DirectIndexDefinition,
+    DirectRow, ExecutionBudget, ExecutionError, ExecutionMode, IndexEvidence, LogicalPlan,
+    Parameters, PhysicalPlan, PlanningError, QueryResult, ScalarValue, StatisticsError,
+    StatisticsProvider, TableStatistics,
 };
 use coheryn_storage::{CreateOptions, DatabaseFile, StorageError};
 use coheryn_table::{TransactionalHeap, TransactionalHeapError};
 use coheryn_types::RowId;
+use coheryn_vector::{
+    exact_scan_records, open_segment, publish_segment, selected_exact_kernel, DenseVector,
+    ExactScanReport, ExactTopK, PublishedVectorRecord, TypedVector, VectorCandidate, VectorId,
+    VectorRecord, VectorReference, VectorScanError, VectorSegmentError, VectorType,
+};
 use coheryn_wal::{RecordType, Wal, WalError, WalOptions};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::error::Error;
 use std::ffi::OsString;
 use std::fmt;
@@ -35,8 +56,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::admin::{
-    AnalyzeReport, DeepIntegrityReport, ReindexReport, RuntimeVacuumReport, TableVacuumReport,
-    VacuumOptions,
+    AnalyzeReport, CandidateAuthorizationReport, DeepIntegrityReport, FullTextBuildReport,
+    FullTextDropReport, FullTextFallbackReason, GovernedFullTextSearchReport,
+    GovernedHybridSearchReport, GovernedVectorSearchReport, HnswBuildReport, HnswDropReport,
+    HnswFallbackReason, HybridSearchOptions, ReindexReport, RuntimeVacuumReport, TableVacuumReport,
+    VacuumOptions, VectorCompactionReport,
 };
 use crate::backup::{
     create_bundle, ensure_bundle_destination, restore_bundle, BackupError, BackupReport,
@@ -250,6 +274,10 @@ impl TransactionalRuntime {
                 .indexes
                 .iter()
                 .any(|index| index.table_id == descriptor.object_id)
+                || snapshot
+                    .full_text_indexes
+                    .iter()
+                    .any(|index| index.table_id == descriptor.object_id)
         }) {
             return Err(RuntimeError::TableRequiresGovernedAccess(name.to_owned()));
         }
@@ -269,6 +297,1339 @@ impl TransactionalRuntime {
             .lock_catalog()?
             .as_ref()
             .map_or_else(Vec::new, |snapshot| snapshot.tables.clone()))
+    }
+
+    /// Creates, synchronizes, and catalog-registers one authoritative vector record.
+    ///
+    /// The returned reference is issued only after both the immutable segment
+    /// chain and its ownership/type descriptor are durable. A later transaction
+    /// may therefore store the reference without exposing partial vector bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] for active transactions, identity exhaustion,
+    /// vector/type mismatch, segment I/O, or catalog publication failure.
+    #[allow(clippy::too_many_lines)] // One ordered copy-on-write publication transaction.
+    pub fn create_vector_record(
+        &self,
+        vector_type: VectorType,
+        source_hash: [u8; 32],
+        vector: DenseVector,
+    ) -> Result<PublishedVectorRecord, RuntimeError> {
+        let _serial = self.lock_catalog_serial()?;
+        let _clean = self.transactions.begin_clean_maintenance()?;
+        if self.legacy_catalog {
+            return Err(RuntimeError::LegacyCatalogRequiresMigration);
+        }
+        let mut catalog = self.lock_catalog()?;
+        let mut next = catalog.clone().unwrap_or_else(empty_catalog);
+        let existing = next
+            .vector_segments
+            .iter()
+            .rposition(|segment| segment.vector_type == vector_type);
+        let (object_id, reference, published, replacing) = if let Some(position) = existing {
+            let descriptor = next.vector_segments[position];
+            let (mut records, _) = open_segment(&self.pool, descriptor.root)?;
+            let next_vector_id = records
+                .iter()
+                .map(|record| record.reference().vector_id().get())
+                .max()
+                .unwrap_or(0)
+                .checked_add(1)
+                .and_then(VectorId::new)
+                .ok_or(RuntimeError::IdentityExhausted)?;
+            let reference = VectorReference::new(descriptor.object_id.get(), next_vector_id, 1)
+                .ok_or(RuntimeError::IdentityExhausted)?;
+            let record = VectorRecord::new(reference, vector_type, source_hash, vector.clone())
+                .map_err(VectorSegmentError::Record)?;
+            records.push(record);
+            match publish_segment(&self.pool, descriptor.object_id.get(), &records) {
+                Ok(published) => (descriptor.object_id, reference, published, Some(position)),
+                Err(VectorSegmentError::SegmentTooLarge | VectorSegmentError::TooManyRecords) => {
+                    let object_id = ObjectId::new(next.next_object_id)
+                        .ok_or(RuntimeError::IdentityExhausted)?;
+                    next.next_object_id = next
+                        .next_object_id
+                        .checked_add(1)
+                        .ok_or(RuntimeError::IdentityExhausted)?;
+                    let reference = VectorReference::new(
+                        object_id.get(),
+                        VectorId::new(1).ok_or(RuntimeError::IdentityExhausted)?,
+                        1,
+                    )
+                    .ok_or(RuntimeError::IdentityExhausted)?;
+                    let record = VectorRecord::new(reference, vector_type, source_hash, vector)
+                        .map_err(VectorSegmentError::Record)?;
+                    let published = publish_segment(&self.pool, object_id.get(), &[record])?;
+                    (object_id, reference, published, None)
+                }
+                Err(error) => return Err(error.into()),
+            }
+        } else {
+            let object_id =
+                ObjectId::new(next.next_object_id).ok_or(RuntimeError::IdentityExhausted)?;
+            next.next_object_id = next
+                .next_object_id
+                .checked_add(1)
+                .ok_or(RuntimeError::IdentityExhausted)?;
+            let reference = VectorReference::new(
+                object_id.get(),
+                VectorId::new(1).ok_or(RuntimeError::IdentityExhausted)?,
+                1,
+            )
+            .ok_or(RuntimeError::IdentityExhausted)?;
+            let record = VectorRecord::new(reference, vector_type, source_hash, vector)
+                .map_err(VectorSegmentError::Record)?;
+            let published = publish_segment(&self.pool, object_id.get(), &[record])?;
+            (object_id, reference, published, None)
+        };
+        let mut ownership_pages = published.pages.clone();
+        ownership_pages.sort_unstable();
+        next.generation = next
+            .generation
+            .checked_add(1)
+            .ok_or(RuntimeError::IdentityExhausted)?;
+        if let Some(position) = replacing {
+            next.vector_segments[position].root = published.root;
+            let owner = next
+                .objects
+                .iter_mut()
+                .find(|owner| owner.object_id == object_id)
+                .ok_or(RuntimeError::IntegrityViolation(
+                    "vector segment has no ownership descriptor",
+                ))?;
+            owner.root = published.root;
+            owner.pages = ownership_pages;
+        } else {
+            next.objects.push(OwnedObject {
+                object_id,
+                kind: ObjectKind::VectorSegment,
+                root: published.root,
+                pages: ownership_pages,
+            });
+            next.vector_segments.push(VectorSegmentDescriptor {
+                object_id,
+                root: published.root,
+                vector_type,
+            });
+        }
+        next.validate()?;
+        SystemCatalog::publish(Arc::clone(&self.pool), next.clone())?;
+        *catalog = Some(next);
+        Ok(PublishedVectorRecord {
+            root: published.root,
+            pages: published.pages,
+            reference,
+        })
+    }
+
+    /// Resolves and fully validates one catalog-owned vector reference.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] when the segment is absent, its catalog type or
+    /// root disagrees, or any page/record validation fails.
+    pub fn open_vector_record(
+        &self,
+        reference: VectorReference,
+    ) -> Result<VectorRecord, RuntimeError> {
+        let object_id = ObjectId::new(reference.segment_id())
+            .ok_or(RuntimeError::VectorNotFound(reference.segment_id()))?;
+        let descriptor = self
+            .lock_catalog()?
+            .as_ref()
+            .and_then(|catalog| {
+                catalog
+                    .vector_segments
+                    .iter()
+                    .find(|segment| segment.object_id == object_id)
+                    .copied()
+            })
+            .ok_or(RuntimeError::VectorNotFound(reference.segment_id()))?;
+        let (records, _) = open_segment(&self.pool, descriptor.root)?;
+        let record = records
+            .into_iter()
+            .find(|record| record.reference() == reference)
+            .ok_or(RuntimeError::VectorGenerationNotFound(reference))?;
+        if record.vector_type() != descriptor.vector_type {
+            return Err(RuntimeError::IntegrityViolation(
+                "vector record disagrees with catalog metadata",
+            ));
+        }
+        Ok(record)
+    }
+
+    /// Appends a new immutable generation for one stable logical vector.
+    ///
+    /// The current segment is decoded and copied with the replacement into a
+    /// new synchronized root. The catalog root switches only after that root
+    /// is complete; every older generation remains resolvable until governed
+    /// compaction proves it is no longer referenced by any physical row version.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] when `current` is absent or not the latest
+    /// generation, the replacement violates the segment type, capacity is
+    /// exhausted, or durable publication fails.
+    pub fn replace_vector_record(
+        &self,
+        current: VectorReference,
+        source_hash: [u8; 32],
+        vector: DenseVector,
+    ) -> Result<PublishedVectorRecord, RuntimeError> {
+        let _serial = self.lock_catalog_serial()?;
+        let _clean = self.transactions.begin_clean_maintenance()?;
+        if self.legacy_catalog {
+            return Err(RuntimeError::LegacyCatalogRequiresMigration);
+        }
+        let object_id = ObjectId::new(current.segment_id())
+            .ok_or(RuntimeError::VectorNotFound(current.segment_id()))?;
+        let mut catalog = self.lock_catalog()?;
+        let mut next = catalog.clone().unwrap_or_else(empty_catalog);
+        let position = next
+            .vector_segments
+            .iter()
+            .position(|segment| segment.object_id == object_id)
+            .ok_or(RuntimeError::VectorNotFound(current.segment_id()))?;
+        let descriptor = next.vector_segments[position];
+        let (mut records, _) = open_segment(&self.pool, descriptor.root)?;
+        let latest = records
+            .iter()
+            .filter(|record| record.reference().vector_id() == current.vector_id())
+            .map(VectorRecord::reference)
+            .max()
+            .ok_or(RuntimeError::VectorGenerationNotFound(current))?;
+        if latest != current {
+            return Err(RuntimeError::StaleVectorGeneration {
+                requested: current,
+                latest,
+            });
+        }
+        let generation = current
+            .generation()
+            .checked_add(1)
+            .ok_or(RuntimeError::IdentityExhausted)?;
+        let reference = VectorReference::new(current.segment_id(), current.vector_id(), generation)
+            .ok_or(RuntimeError::IdentityExhausted)?;
+        records.push(
+            VectorRecord::new(reference, descriptor.vector_type, source_hash, vector)
+                .map_err(VectorSegmentError::Record)?,
+        );
+        records.sort_unstable_by_key(VectorRecord::reference);
+        let published = publish_segment(&self.pool, object_id.get(), &records)?;
+        let mut ownership_pages = published.pages.clone();
+        ownership_pages.sort_unstable();
+        next.vector_segments[position].root = published.root;
+        let owner = next
+            .objects
+            .iter_mut()
+            .find(|owner| owner.object_id == object_id)
+            .ok_or(RuntimeError::IntegrityViolation(
+                "vector segment has no ownership descriptor",
+            ))?;
+        owner.root = published.root;
+        owner.pages = ownership_pages;
+        next.generation = next
+            .generation
+            .checked_add(1)
+            .ok_or(RuntimeError::IdentityExhausted)?;
+        next.validate()?;
+        SystemCatalog::publish(Arc::clone(&self.pool), next.clone())?;
+        *catalog = Some(next);
+        Ok(PublishedVectorRecord {
+            root: published.root,
+            pages: published.pages,
+            reference,
+        })
+    }
+
+    /// Rewrites vector segments without obsolete unreferenced generations.
+    ///
+    /// A clean-maintenance guard freezes transaction starts while every retained
+    /// physical heap tuple version is inspected. Compaction preserves every
+    /// referenced generation plus the latest generation of each logical vector.
+    /// Replacement roots are fully synchronized before one catalog publication
+    /// switches ownership, so interruption leaves the prior roots authoritative.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] for active transactions, malformed physical
+    /// rows, dangling vector references, segment corruption/capacity, or catalog
+    /// publication failure.
+    #[allow(clippy::too_many_lines)] // Retention proof and root switch remain one audit unit.
+    pub fn compact_vector_segments(&self) -> Result<VectorCompactionReport, RuntimeError> {
+        let _serial = self.lock_catalog_serial()?;
+        let _clean = self.transactions.begin_clean_maintenance()?;
+        if self.legacy_catalog {
+            return Err(RuntimeError::LegacyCatalogRequiresMigration);
+        }
+        let catalog = self.lock_catalog()?.clone().unwrap_or_else(empty_catalog);
+        let mut retained_references = HashSet::new();
+        let mut physical_rows_scanned = 0_usize;
+        {
+            let tables = self.lock_tables()?;
+            for descriptor in &catalog.tables {
+                let table = tables
+                    .get(&descriptor.object_id)
+                    .ok_or_else(|| RuntimeError::TableNotFound(descriptor.name.clone()))?;
+                let visited = table.visit_physical_records(|record| {
+                    retained_references.extend(record.values.iter().filter_map(|value| {
+                        if let StoredValue::Vector(reference) = value {
+                            Some(*reference)
+                        } else {
+                            None
+                        }
+                    }));
+                })?;
+                physical_rows_scanned = physical_rows_scanned
+                    .checked_add(visited)
+                    .ok_or(RuntimeError::IdentityExhausted)?;
+            }
+        }
+
+        let mut available_references = HashSet::new();
+        let mut replacements = Vec::new();
+        let mut report = VectorCompactionReport {
+            physical_rows_scanned,
+            ..VectorCompactionReport::default()
+        };
+        for (position, descriptor) in catalog.vector_segments.iter().copied().enumerate() {
+            let (records, _) = open_segment(&self.pool, descriptor.root)?;
+            report.records_before = report
+                .records_before
+                .checked_add(records.len())
+                .ok_or(RuntimeError::IdentityExhausted)?;
+            available_references.extend(records.iter().map(VectorRecord::reference));
+            let mut latest = HashMap::new();
+            for record in &records {
+                latest
+                    .entry(record.reference().vector_id())
+                    .and_modify(|generation: &mut u64| {
+                        *generation = (*generation).max(record.reference().generation());
+                    })
+                    .or_insert(record.reference().generation());
+            }
+            let retained: Vec<_> = records
+                .iter()
+                .filter(|record| {
+                    retained_references.contains(&record.reference())
+                        || latest.get(&record.reference().vector_id())
+                            == Some(&record.reference().generation())
+                })
+                .cloned()
+                .collect();
+            report.records_after = report
+                .records_after
+                .checked_add(retained.len())
+                .ok_or(RuntimeError::IdentityExhausted)?;
+            if retained.len() != records.len() {
+                let published = publish_segment(&self.pool, descriptor.object_id.get(), &retained)?;
+                replacements.push((position, published));
+            }
+        }
+        if let Some(reference) = retained_references
+            .difference(&available_references)
+            .next()
+            .copied()
+        {
+            return Err(RuntimeError::VectorGenerationNotFound(reference));
+        }
+        report.generations_reclaimed = report
+            .records_before
+            .checked_sub(report.records_after)
+            .ok_or(RuntimeError::IntegrityViolation(
+                "vector compaction retained more records than it scanned",
+            ))?;
+        report.segments_rewritten = replacements.len();
+        if replacements.is_empty() {
+            return Ok(report);
+        }
+
+        let mut next = catalog.clone();
+        for (position, published) in replacements {
+            let object_id = next.vector_segments[position].object_id;
+            next.vector_segments[position].root = published.root;
+            let owner = next
+                .objects
+                .iter_mut()
+                .find(|owner| owner.object_id == object_id)
+                .ok_or(RuntimeError::IntegrityViolation(
+                    "vector segment has no ownership descriptor",
+                ))?;
+            owner.root = published.root;
+            owner.pages = published.pages;
+            owner.pages.sort_unstable();
+        }
+        next.generation = next
+            .generation
+            .checked_add(1)
+            .ok_or(RuntimeError::IdentityExhausted)?;
+        next.validate()?;
+        SystemCatalog::publish(Arc::clone(&self.pool), next.clone())?;
+        *self.lock_catalog()? = Some(next);
+        Ok(report)
+    }
+
+    /// Executes an authoritative exact flat search over one semantic space.
+    ///
+    /// Catalog descriptors select only records whose complete vector type is
+    /// equal to `vector_type`. Records are decoded and validated directly from
+    /// their authoritative page chains; no derived index participates.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] for an invalid query, zero `k`, poisoned
+    /// catalog access, record corruption/I/O, or exact-distance failure.
+    pub fn exact_vector_search(
+        &self,
+        vector_type: VectorType,
+        query: &DenseVector,
+        k: usize,
+    ) -> Result<ExactScanReport, RuntimeError> {
+        let query = TypedVector::new(vector_type, query).map_err(VectorScanError::Search)?;
+        let roots: Vec<_> = self
+            .lock_catalog()?
+            .as_ref()
+            .map(|catalog| {
+                catalog
+                    .vector_segments
+                    .iter()
+                    .filter(|segment| segment.vector_type == vector_type)
+                    .map(|segment| segment.root)
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(exact_scan_records(&self.pool, &roots, query, k)?)
+    }
+
+    /// Builds and atomically catalogs one immutable multilayer HNSW graph.
+    ///
+    /// Construction is deterministic for the same source and build metadata,
+    /// uses bounded `ef_construction` search, and publishes through one durable
+    /// catalog-root switch after the complete graph has synchronized.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] for active transactions, absent/corrupt source
+    /// segments, invalid parameters, identity exhaustion, graph persistence, or
+    /// catalog publication failure.
+    #[allow(clippy::too_many_lines)] // One ordered graph and catalog publication transaction.
+    pub fn build_hnsw_index(
+        &self,
+        segment_id: u64,
+        parameters: HnswParameters,
+    ) -> Result<HnswBuildReport, RuntimeError> {
+        let _serial = self.lock_catalog_serial()?;
+        let _clean = self.transactions.begin_clean_maintenance()?;
+        if self.legacy_catalog {
+            return Err(RuntimeError::LegacyCatalogRequiresMigration);
+        }
+        let segment_id =
+            ObjectId::new(segment_id).ok_or(RuntimeError::VectorNotFound(segment_id))?;
+        let mut catalog = self.lock_catalog()?;
+        let mut next = catalog.clone().unwrap_or_else(empty_catalog);
+        let segment = next
+            .vector_segments
+            .iter()
+            .find(|segment| segment.object_id == segment_id)
+            .copied()
+            .ok_or(RuntimeError::VectorNotFound(segment_id.get()))?;
+        let (records, _) = open_segment(&self.pool, segment.root)?;
+        let existing = next
+            .hnsw_indexes
+            .iter()
+            .position(|index| index.segment_id == segment_id);
+        let (index_id, build_generation) = if let Some(position) = existing {
+            let descriptor = next.hnsw_indexes[position];
+            (
+                descriptor.object_id,
+                descriptor
+                    .build_generation
+                    .checked_add(1)
+                    .ok_or(RuntimeError::IdentityExhausted)?,
+            )
+        } else {
+            let index_id =
+                ObjectId::new(next.next_object_id).ok_or(RuntimeError::IdentityExhausted)?;
+            next.next_object_id = next
+                .next_object_id
+                .checked_add(1)
+                .ok_or(RuntimeError::IdentityExhausted)?;
+            (index_id, 1)
+        };
+        let graph = build_graph(
+            HnswBuildMetadata {
+                index_id: index_id.get(),
+                segment_id: segment_id.get(),
+                source_root: segment.root,
+                vector_type: segment.vector_type,
+                parameters,
+                build_generation,
+                applied_commit_sequence: 0,
+            },
+            &records,
+        )?;
+        let published = publish_graph(&self.pool, &graph)?;
+        let descriptor = HnswIndexDescriptor {
+            object_id: index_id,
+            segment_id,
+            root: published.root,
+            source_root: segment.root,
+            vector_type: segment.vector_type,
+            m: parameters.m,
+            ef_construction: parameters.ef_construction,
+            build_generation,
+            applied_commit_sequence: 0,
+            state: HnswIndexState::Current,
+        };
+        let mut pages = published.pages.clone();
+        pages.sort_unstable();
+        if let Some(position) = existing {
+            next.hnsw_indexes[position] = descriptor;
+            let owner = next
+                .objects
+                .iter_mut()
+                .find(|owner| owner.object_id == index_id)
+                .ok_or(RuntimeError::IntegrityViolation(
+                    "HNSW index has no ownership descriptor",
+                ))?;
+            owner.root = published.root;
+            owner.pages = pages;
+        } else {
+            next.objects.push(OwnedObject {
+                object_id: index_id,
+                kind: ObjectKind::HnswIndex,
+                root: published.root,
+                pages,
+            });
+            next.hnsw_indexes.push(descriptor);
+        }
+        next.generation = next
+            .generation
+            .checked_add(1)
+            .ok_or(RuntimeError::IdentityExhausted)?;
+        next.validate()?;
+        SystemCatalog::publish(Arc::clone(&self.pool), next.clone())?;
+        *catalog = Some(next);
+        Ok(HnswBuildReport {
+            index_id,
+            segment_id,
+            root: published.root,
+            build_generation,
+            node_count: graph.nodes.len(),
+            page_count: published.pages.len(),
+        })
+    }
+
+    /// Compatibility alias for the M4F graph-build entry point.
+    ///
+    /// This now builds the complete M4G multilayer topology.
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`Self::build_hnsw_index`] failures.
+    pub fn build_hnsw_foundation(
+        &self,
+        segment_id: u64,
+        parameters: HnswParameters,
+    ) -> Result<HnswBuildReport, RuntimeError> {
+        self.build_hnsw_index(segment_id, parameters)
+    }
+
+    /// Removes one rebuildable HNSW index without changing authoritative vectors.
+    ///
+    /// The catalog and ownership switch is atomic. Former graph pages become
+    /// ordinary reclaimable orphans and are reused only by governed maintenance.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] for active transactions, legacy catalogs,
+    /// absent source/index identities, or catalog publication failure.
+    pub fn drop_hnsw_index(&self, segment_id: u64) -> Result<HnswDropReport, RuntimeError> {
+        let _serial = self.lock_catalog_serial()?;
+        let _clean = self.transactions.begin_clean_maintenance()?;
+        if self.legacy_catalog {
+            return Err(RuntimeError::LegacyCatalogRequiresMigration);
+        }
+        let segment_id =
+            ObjectId::new(segment_id).ok_or(RuntimeError::VectorNotFound(segment_id))?;
+        let mut catalog = self.lock_catalog()?;
+        let mut next = catalog.clone().unwrap_or_else(empty_catalog);
+        if !next
+            .vector_segments
+            .iter()
+            .any(|segment| segment.object_id == segment_id)
+        {
+            return Err(RuntimeError::VectorNotFound(segment_id.get()));
+        }
+        let position = next
+            .hnsw_indexes
+            .iter()
+            .position(|index| index.segment_id == segment_id)
+            .ok_or(RuntimeError::HnswIndexNotFound(segment_id.get()))?;
+        let descriptor = next.hnsw_indexes.remove(position);
+        let owner_position = next
+            .objects
+            .iter()
+            .position(|owner| owner.object_id == descriptor.object_id)
+            .ok_or(RuntimeError::IntegrityViolation(
+                "HNSW index has no ownership descriptor",
+            ))?;
+        let owner = next.objects.remove(owner_position);
+        next.generation = next
+            .generation
+            .checked_add(1)
+            .ok_or(RuntimeError::IdentityExhausted)?;
+        next.validate()?;
+        SystemCatalog::publish(Arc::clone(&self.pool), next.clone())?;
+        *catalog = Some(next);
+        Ok(HnswDropReport {
+            index_id: descriptor.object_id,
+            segment_id,
+            previous_root: descriptor.root,
+            pages_unowned: owner.pages.len(),
+        })
+    }
+
+    /// Rebuilds and atomically publishes one immutable full-text index.
+    ///
+    /// Source rows are read through a serializable transaction. The published
+    /// segment is usable only at that transaction's commit-sequence boundary;
+    /// later or older snapshots use authoritative source-text fallback.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] for missing/non-text columns, source conflicts,
+    /// malformed text, persistence failure, or catalog publication failure.
+    #[allow(clippy::too_many_lines)] // One ordered source/build/publication transaction.
+    pub fn build_full_text_index(
+        &self,
+        table_name: &str,
+        column_name: &str,
+    ) -> Result<FullTextBuildReport, RuntimeError> {
+        let _serial = self.lock_catalog_serial()?;
+        let clean_probe = self.transactions.begin_clean_maintenance()?;
+        drop(clean_probe);
+        if self.legacy_catalog {
+            return Err(RuntimeError::LegacyCatalogRequiresMigration);
+        }
+        let mut catalog = self.lock_catalog()?;
+        let mut next = catalog.clone().unwrap_or_else(empty_catalog);
+        let table_descriptor = next
+            .table(table_name)
+            .cloned()
+            .ok_or_else(|| RuntimeError::TableNotFound(table_name.to_owned()))?;
+        let column = table_descriptor
+            .columns
+            .iter()
+            .find(|column| column.name.eq_ignore_ascii_case(column_name))
+            .cloned()
+            .ok_or_else(|| RuntimeError::ColumnNotFound(column_name.to_owned()))?;
+        if column.logical_type != LogicalType::Text {
+            return Err(RuntimeError::FullTextRequiresTextColumn(column.name));
+        }
+        let field_id =
+            FieldId::new(column.column_id.get()).ok_or(RuntimeError::IdentityExhausted)?;
+        let table = self
+            .lock_tables()?
+            .get(&table_descriptor.object_id)
+            .cloned()
+            .ok_or_else(|| RuntimeError::TableNotFound(table_name.to_owned()))?;
+        let existing = next.full_text_indexes.iter().position(|index| {
+            index.table_id == table_descriptor.object_id && index.column_id == column.column_id
+        });
+        let (index_id, build_generation) = if let Some(position) = existing {
+            let descriptor = next.full_text_indexes[position];
+            (
+                descriptor.object_id,
+                descriptor
+                    .build_generation
+                    .checked_add(1)
+                    .ok_or(RuntimeError::IdentityExhausted)?,
+            )
+        } else {
+            let identity =
+                ObjectId::new(next.next_object_id).ok_or(RuntimeError::IdentityExhausted)?;
+            next.next_object_id = next
+                .next_object_id
+                .checked_add(1)
+                .ok_or(RuntimeError::IdentityExhausted)?;
+            (identity, 1)
+        };
+        let build_transaction = self.transactions.begin(IsolationLevel::Serializable)?;
+        let index_result = (|| -> Result<FullTextIndex, RuntimeError> {
+            let ordinal =
+                usize::try_from(column.ordinal).map_err(|_| RuntimeError::IdentityExhausted)?;
+            let mut documents = Vec::new();
+            for (row_id, row) in table.scan(build_transaction.snapshot)? {
+                let fields = match row.values.get(ordinal) {
+                    Some(StoredValue::Text(text)) => vec![FullTextField {
+                        field_id,
+                        text: text.clone(),
+                    }],
+                    Some(StoredValue::Null) if column.nullable => Vec::new(),
+                    _ => {
+                        return Err(RuntimeError::FullTextRequiresTextColumn(
+                            column.name.clone(),
+                        ))
+                    }
+                };
+                documents.push(FullTextDocument { row_id, fields });
+            }
+            Ok(FullTextIndex::build_v1(documents)?)
+        })();
+        let index = match index_result {
+            Ok(index) => index,
+            Err(error) => {
+                self.transactions.abort(build_transaction)?;
+                return Err(error);
+            }
+        };
+        let applied = self.transactions.commit(build_transaction)?.0;
+        let document_count = index.document_count();
+        let segment = FullTextSegment {
+            metadata: FullTextBuildMetadata {
+                index_id: index_id.get(),
+                table_id: table_descriptor.object_id.get(),
+                column_id: column.column_id.get(),
+                schema_version: table_descriptor.schema_version,
+                build_generation,
+                applied_commit_sequence: applied,
+            },
+            index,
+        };
+        let published = publish_full_text_segment(&self.pool, &segment)?;
+        let _clean = self.transactions.begin_clean_maintenance()?;
+        let descriptor = FullTextIndexDescriptor {
+            object_id: index_id,
+            table_id: table_descriptor.object_id,
+            column_id: column.column_id,
+            root: published.root,
+            schema_version: table_descriptor.schema_version,
+            tokenizer_version: segment.index.tokenizer_version(),
+            build_generation,
+            applied_commit_sequence: applied,
+            state: FullTextIndexState::Current,
+        };
+        let mut pages = published.pages.clone();
+        pages.sort_unstable();
+        if let Some(position) = existing {
+            next.full_text_indexes[position] = descriptor;
+            let owner = next
+                .objects
+                .iter_mut()
+                .find(|owner| owner.object_id == index_id)
+                .ok_or(RuntimeError::IntegrityViolation(
+                    "full-text index has no ownership descriptor",
+                ))?;
+            owner.root = published.root;
+            owner.pages = pages;
+        } else {
+            next.objects.push(OwnedObject {
+                object_id: index_id,
+                kind: ObjectKind::FullTextIndex,
+                root: published.root,
+                pages,
+            });
+            next.full_text_indexes.push(descriptor);
+        }
+        next.generation = next
+            .generation
+            .checked_add(1)
+            .ok_or(RuntimeError::IdentityExhausted)?;
+        next.validate()?;
+        SystemCatalog::publish(Arc::clone(&self.pool), next.clone())?;
+        *catalog = Some(next);
+        Ok(FullTextBuildReport {
+            index_id,
+            table_id: table_descriptor.object_id,
+            root: published.root,
+            build_generation,
+            document_count,
+            page_count: published.pages.len(),
+        })
+    }
+
+    /// Removes one rebuildable full-text index without changing source text.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] for missing identities, active transactions,
+    /// legacy catalogs, or publication failure.
+    pub fn drop_full_text_index(
+        &self,
+        table_name: &str,
+        column_name: &str,
+    ) -> Result<FullTextDropReport, RuntimeError> {
+        let _serial = self.lock_catalog_serial()?;
+        let _clean = self.transactions.begin_clean_maintenance()?;
+        let mut catalog = self.lock_catalog()?;
+        let mut next = catalog.clone().unwrap_or_else(empty_catalog);
+        let table = next
+            .table(table_name)
+            .cloned()
+            .ok_or_else(|| RuntimeError::TableNotFound(table_name.to_owned()))?;
+        let column = table
+            .columns
+            .iter()
+            .find(|column| column.name.eq_ignore_ascii_case(column_name))
+            .ok_or_else(|| RuntimeError::ColumnNotFound(column_name.to_owned()))?;
+        let position = next
+            .full_text_indexes
+            .iter()
+            .position(|index| {
+                index.table_id == table.object_id && index.column_id == column.column_id
+            })
+            .ok_or_else(|| RuntimeError::FullTextIndexNotFound(column_name.to_owned()))?;
+        let descriptor = next.full_text_indexes.remove(position);
+        let owner_position = next
+            .objects
+            .iter()
+            .position(|owner| owner.object_id == descriptor.object_id)
+            .ok_or(RuntimeError::IntegrityViolation(
+                "full-text index has no ownership descriptor",
+            ))?;
+        let owner = next.objects.remove(owner_position);
+        next.generation = next
+            .generation
+            .checked_add(1)
+            .ok_or(RuntimeError::IdentityExhausted)?;
+        next.validate()?;
+        SystemCatalog::publish(Arc::clone(&self.pool), next.clone())?;
+        *catalog = Some(next);
+        Ok(FullTextDropReport {
+            index_id: descriptor.object_id,
+            table_id: table.object_id,
+            previous_root: descriptor.root,
+            pages_unowned: owner.pages.len(),
+        })
+    }
+
+    /// Searches a text column with persisted acceleration or authoritative fallback.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] for source mismatch, snapshot/table failure, or
+    /// full-text query failure. Derived corruption becomes observable fallback.
+    pub fn search_full_text(
+        &self,
+        table_name: &str,
+        column_name: &str,
+        snapshot: Snapshot,
+        query: &FullTextQuery,
+        authorized: &AuthorizedCandidateSet<RowId>,
+    ) -> Result<GovernedFullTextSearchReport, RuntimeError> {
+        let catalog = self.lock_catalog()?.clone().unwrap_or_else(empty_catalog);
+        let table_descriptor = catalog
+            .table(table_name)
+            .cloned()
+            .ok_or_else(|| RuntimeError::TableNotFound(table_name.to_owned()))?;
+        let column = table_descriptor
+            .columns
+            .iter()
+            .find(|column| column.name.eq_ignore_ascii_case(column_name))
+            .cloned()
+            .ok_or_else(|| RuntimeError::ColumnNotFound(column_name.to_owned()))?;
+        let field_id =
+            FieldId::new(column.column_id.get()).ok_or(RuntimeError::IdentityExhausted)?;
+        if column.logical_type != LogicalType::Text || query.field_id != field_id {
+            return Err(RuntimeError::FullTextSourceMismatch);
+        }
+        let descriptor = catalog.full_text_indexes.iter().find(|index| {
+            index.table_id == table_descriptor.object_id && index.column_id == column.column_id
+        });
+        let mut fallback = descriptor.map_or(Some(FullTextFallbackReason::Missing), |index| {
+            if index.state != FullTextIndexState::Current {
+                Some(FullTextFallbackReason::NonCurrent(index.state))
+            } else if index.schema_version != table_descriptor.schema_version
+                || index.applied_commit_sequence != snapshot.visible_through.0
+            {
+                Some(FullTextFallbackReason::StaleSource)
+            } else {
+                None
+            }
+        });
+        if fallback.is_none() {
+            if let Some(index) = descriptor {
+                if let Ok((segment, mut pages)) = open_full_text_segment(&self.pool, index.root) {
+                    pages.sort_unstable();
+                    let owner_matches = catalog
+                        .objects
+                        .iter()
+                        .any(|owner| owner.object_id == index.object_id && owner.pages == pages);
+                    if owner_matches && full_text_matches_source(&segment, index, &table_descriptor)
+                    {
+                        return Ok(GovernedFullTextSearchReport {
+                            search: segment.index.search_v1_authorized(query, authorized)?,
+                            fallback: None,
+                        });
+                    }
+                }
+            }
+            fallback = Some(FullTextFallbackReason::Corrupt);
+        }
+        let source = self.authorized_full_text_source(
+            &table_descriptor,
+            &column,
+            field_id,
+            snapshot,
+            authorized,
+        )?;
+        Ok(GovernedFullTextSearchReport {
+            search: source.search_v1_authorized(query, authorized)?,
+            fallback,
+        })
+    }
+
+    fn authorized_full_text_source(
+        &self,
+        table_descriptor: &TableDescriptor,
+        column: &ColumnDescriptor,
+        field_id: FieldId,
+        snapshot: Snapshot,
+        authorized: &AuthorizedCandidateSet<RowId>,
+    ) -> Result<FullTextIndex, RuntimeError> {
+        let table = self
+            .lock_tables()?
+            .get(&table_descriptor.object_id)
+            .cloned()
+            .ok_or_else(|| RuntimeError::TableNotFound(table_descriptor.name.clone()))?;
+        let ordinal =
+            usize::try_from(column.ordinal).map_err(|_| RuntimeError::IdentityExhausted)?;
+        let mut documents = Vec::new();
+        for (row_id, row) in table.scan(snapshot)? {
+            if !authorized.contains(row_id) {
+                continue;
+            }
+            let fields = match row.values.get(ordinal) {
+                Some(StoredValue::Text(text)) => vec![FullTextField {
+                    field_id,
+                    text: text.clone(),
+                }],
+                Some(StoredValue::Null) if column.nullable => Vec::new(),
+                _ => {
+                    return Err(RuntimeError::FullTextRequiresTextColumn(
+                        column.name.clone(),
+                    ))
+                }
+            };
+            documents.push(FullTextDocument { row_id, fields });
+        }
+        FullTextIndex::build_v1(documents).map_err(RuntimeError::FullText)
+    }
+
+    /// Searches compatible current HNSW graphs with bounded traversal state.
+    ///
+    /// Every segment must have a current, source-bound, valid graph. Otherwise
+    /// the entire vector space uses authoritative exact search so results are
+    /// never silently incomplete. Segment ANN results merge by stable global
+    /// distance/reference order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] for invalid query breadth or authoritative
+    /// search failure. Derived graph corruption becomes an observable exact
+    /// fallback instead of authoritative data corruption.
+    #[allow(clippy::too_many_lines)] // Ordered governance precedes all ANN output.
+    pub fn search_vectors_with_hnsw(
+        &self,
+        vector_type: VectorType,
+        query: &DenseVector,
+        k: usize,
+        ef_search: usize,
+    ) -> Result<GovernedVectorSearchReport, RuntimeError> {
+        if k == 0 || ef_search < k || ef_search > MAX_SEARCH_EF {
+            return Err(HnswError::InvalidSearchParameters.into());
+        }
+        let catalog = self.lock_catalog()?.clone().unwrap_or_else(empty_catalog);
+        let segments: Vec<_> = catalog
+            .vector_segments
+            .iter()
+            .filter(|segment| segment.vector_type == vector_type)
+            .copied()
+            .collect();
+        let mut fallback = None;
+        let mut traversals = Vec::with_capacity(segments.len());
+        let mut matches = Vec::new();
+        for segment in &segments {
+            let Some(index) = catalog
+                .hnsw_indexes
+                .iter()
+                .find(|index| index.segment_id == segment.object_id)
+            else {
+                fallback = Some(HnswFallbackReason::Missing);
+                break;
+            };
+            if index.state != HnswIndexState::Current {
+                fallback = Some(HnswFallbackReason::NonCurrent(index.state));
+                break;
+            }
+            if index.source_root != segment.root || index.vector_type != segment.vector_type {
+                fallback = Some(HnswFallbackReason::StaleSource);
+                break;
+            }
+            let Ok((graph, _)) = open_graph(&self.pool, index.root) else {
+                fallback = Some(HnswFallbackReason::Corrupt);
+                break;
+            };
+            let (records, _) = open_segment(&self.pool, segment.root)?;
+            if !hnsw_matches_source(&graph, index, segment, &records) {
+                fallback = Some(HnswFallbackReason::Corrupt);
+                break;
+            }
+            match search_graph(&graph, &records, query, k, ef_search) {
+                Ok(report) => {
+                    matches.extend(report.matches.iter().copied());
+                    traversals.push(report);
+                }
+                Err(HnswError::Search(error)) => return Err(HnswError::Search(error).into()),
+                Err(_) => {
+                    fallback = Some(HnswFallbackReason::Corrupt);
+                    break;
+                }
+            }
+        }
+        if segments.is_empty() {
+            fallback = Some(HnswFallbackReason::Missing);
+        }
+        if let Some(reason) = fallback {
+            let exact = self.exact_vector_search(vector_type, query, k)?;
+            let candidates = vector_candidate_set(&exact.matches, CandidateEvidence::EXACT_VECTOR)?;
+            return Ok(GovernedVectorSearchReport {
+                matches: exact.matches.clone(),
+                candidates,
+                hnsw: Vec::new(),
+                exact: Some(exact),
+                fallback: Some(reason),
+                authorization: None,
+            });
+        }
+        matches.sort_by(|left, right| {
+            left.distance
+                .total_cmp(&right.distance)
+                .then_with(|| left.reference.cmp(&right.reference))
+        });
+        matches.truncate(k.min(matches.len()));
+        let candidates = vector_candidate_set(&matches, CandidateEvidence::HNSW)?;
+        Ok(GovernedVectorSearchReport {
+            matches,
+            candidates,
+            hnsw: traversals,
+            exact: None,
+            fallback: None,
+            authorization: None,
+        })
+    }
+
+    /// Searches with a conservative default HNSW breadth and exact fallback.
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`Self::search_vectors_with_hnsw`] failures.
+    pub fn search_vectors_with_hnsw_fallback(
+        &self,
+        vector_type: VectorType,
+        query: &DenseVector,
+        k: usize,
+    ) -> Result<GovernedVectorSearchReport, RuntimeError> {
+        self.search_vectors_with_hnsw(vector_type, query, k, k.max(64))
+    }
+
+    /// Resolves authorization-certified visible rows into vector references.
+    ///
+    /// Only rows accepted by the caller's policy are accessed. Mapping retains
+    /// the policy generation and candidate evidence, and NULL vector values are
+    /// omitted. The explicit snapshot remains authoritative for visibility.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] for absent table/column metadata, storage
+    /// failure, a non-vector target column, or `CandidateSet` mapping failure.
+    pub fn resolve_authorized_vector_candidates(
+        &self,
+        table_name: &str,
+        column_name: &str,
+        snapshot: Snapshot,
+        rows: &AuthorizedCandidateSet<RowId>,
+    ) -> Result<AuthorizedCandidateSet<VectorReference>, RuntimeError> {
+        let catalog = self.lock_catalog()?.clone().unwrap_or_else(empty_catalog);
+        let descriptor = catalog
+            .table(table_name)
+            .cloned()
+            .ok_or_else(|| RuntimeError::TableNotFound(table_name.to_owned()))?;
+        let column = descriptor
+            .columns
+            .iter()
+            .find(|column| column.name.eq_ignore_ascii_case(column_name))
+            .ok_or_else(|| RuntimeError::ColumnNotFound(column_name.to_owned()))?;
+        if !matches!(column.logical_type, LogicalType::Vector(_)) {
+            return Err(RuntimeError::CandidateSourceMismatch);
+        }
+        let ordinal =
+            usize::try_from(column.ordinal).map_err(|_| RuntimeError::IdentityExhausted)?;
+        let table = self
+            .lock_tables()?
+            .get(&descriptor.object_id)
+            .cloned()
+            .ok_or_else(|| RuntimeError::TableNotFound(table_name.to_owned()))?;
+        rows.try_filter_map(|entry| {
+            let row = table.get(snapshot, entry.identity)?;
+            match row.values.get(ordinal) {
+                Some(StoredValue::Vector(reference)) => Ok(Some(*reference)),
+                Some(StoredValue::Null) => Ok(None),
+                _ => Err(RuntimeError::CandidateSourceMismatch),
+            }
+        })
+        .map_err(|error| match error {
+            CandidateMapError::Mapping(error) => error,
+            CandidateMapError::CandidateSet(error) => error.into(),
+        })
+    }
+
+    /// Searches only authorization-certified vector references.
+    ///
+    /// A complete authorized vector space may use governed HNSW. A proper
+    /// subset uses exact distance only for authorized references, preventing
+    /// unauthorized records from entering graph navigation or metric scoring.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] for invalid query bounds, dangling or
+    /// incompatible authorized references, source corruption, or metric failure.
+    #[allow(clippy::too_many_lines)] // Security ordering and source proof remain one audit unit.
+    pub fn search_authorized_vectors(
+        &self,
+        vector_type: VectorType,
+        query: &DenseVector,
+        k: usize,
+        ef_search: usize,
+        authorized: &AuthorizedCandidateSet<VectorReference>,
+    ) -> Result<GovernedVectorSearchReport, RuntimeError> {
+        if k == 0 || ef_search < k || ef_search > MAX_SEARCH_EF {
+            return Err(HnswError::InvalidSearchParameters.into());
+        }
+        let typed_query = TypedVector::new(vector_type, query).map_err(HnswError::Search)?;
+        let catalog = self.lock_catalog()?.clone().unwrap_or_else(empty_catalog);
+        let segments: Vec<_> = catalog
+            .vector_segments
+            .iter()
+            .filter(|segment| segment.vector_type == vector_type)
+            .copied()
+            .collect();
+        let mut source_records = Vec::new();
+        let mut pages_scanned = 0_usize;
+        for segment in &segments {
+            let (records, pages) = open_segment(&self.pool, segment.root)?;
+            pages_scanned = pages_scanned
+                .checked_add(pages.len())
+                .ok_or(RuntimeError::IdentityExhausted)?;
+            source_records.extend(records);
+        }
+        let source_references: Vec<_> =
+            source_records.iter().map(VectorRecord::reference).collect();
+        let authorized_references: Vec<_> = authorized.identities().collect();
+        if authorized_references
+            .iter()
+            .any(|reference| source_references.binary_search(reference).is_err())
+        {
+            return Err(RuntimeError::CandidateSourceMismatch);
+        }
+        let authorization = Some(CandidateAuthorizationReport {
+            policy_generation: authorized.policy_generation(),
+            candidates_authorized: authorized.len(),
+        });
+        if authorized_references == source_references {
+            let mut report = self.search_vectors_with_hnsw(vector_type, query, k, ef_search)?;
+            let producer = if report.exact.is_some() {
+                CandidateEvidence::EXACT_VECTOR
+            } else {
+                CandidateEvidence::HNSW
+            };
+            report.candidates =
+                authorized_vector_candidate_set(&report.matches, producer, authorized)?;
+            report.authorization = authorization;
+            return Ok(report);
+        }
+        let allowed: HashSet<_> = authorized_references.iter().copied().collect();
+        let mut top_k = ExactTopK::new(typed_query, k).map_err(HnswError::Search)?;
+        let mut records_scored = 0_usize;
+        for record in &source_records {
+            if allowed.contains(&record.reference()) {
+                let candidate =
+                    TypedVector::new(vector_type, record.vector()).map_err(HnswError::Search)?;
+                top_k
+                    .consider(VectorCandidate::new(record.reference(), candidate))
+                    .map_err(HnswError::Search)?;
+                records_scored += 1;
+            }
+        }
+        if records_scored != authorized.len() {
+            return Err(RuntimeError::CandidateSourceMismatch);
+        }
+        let matches = top_k.finish();
+        let exact = ExactScanReport {
+            kernel: selected_exact_kernel(vector_type),
+            matches: matches.clone(),
+            records_scanned: records_scored,
+            pages_scanned,
+        };
+        let candidates =
+            authorized_vector_candidate_set(&matches, CandidateEvidence::EXACT_VECTOR, authorized)?;
+        Ok(GovernedVectorSearchReport {
+            matches,
+            candidates,
+            hnsw: Vec::new(),
+            exact: Some(exact),
+            fallback: Some(HnswFallbackReason::FilteredScope),
+            authorization,
+        })
+    }
+
+    /// Searches authorized visible rows through native text/vector producers
+    /// and combines their stable rank lists with weighted reciprocal-rank fusion.
+    ///
+    /// A zero producer weight disables that producer before it reads semantic
+    /// values. Existing full-text and HNSW fallback reasons remain observable
+    /// in the returned producer reports.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] for invalid bounds/weights, source mismatch,
+    /// dangling references, producer failures, or fusion invariant violations.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub fn search_hybrid(
+        &self,
+        table_name: &str,
+        text_column_name: &str,
+        vector_column_name: &str,
+        snapshot: Snapshot,
+        text_query: &FullTextQuery,
+        vector_type: VectorType,
+        vector_query: &DenseVector,
+        authorized: &AuthorizedCandidateSet<RowId>,
+        options: HybridSearchOptions,
+    ) -> Result<GovernedHybridSearchReport, RuntimeError> {
+        validate_hybrid_options(options)?;
+        let full_text = if options.text_weight > 0.0 {
+            let mut bounded_query = text_query.clone();
+            bounded_query.k = options.candidate_depth;
+            let report = self.search_full_text(
+                table_name,
+                text_column_name,
+                snapshot,
+                &bounded_query,
+                authorized,
+            )?;
+            Some(report)
+        } else {
+            None
+        };
+        let ranked_text = full_text
+            .as_ref()
+            .map_or_else(Vec::new, |report| report.search.top_k.clone());
+
+        let mut ranked_vectors = Vec::new();
+        let vector = if options.vector_weight > 0.0 {
+            let catalog = self.lock_catalog()?.clone().unwrap_or_else(empty_catalog);
+            let descriptor = catalog
+                .table(table_name)
+                .cloned()
+                .ok_or_else(|| RuntimeError::TableNotFound(table_name.to_owned()))?;
+            let column = descriptor
+                .columns
+                .iter()
+                .find(|column| column.name.eq_ignore_ascii_case(vector_column_name))
+                .cloned()
+                .ok_or_else(|| RuntimeError::ColumnNotFound(vector_column_name.to_owned()))?;
+            if column.logical_type != LogicalType::Vector(vector_type) {
+                return Err(RuntimeError::CandidateSourceMismatch);
+            }
+            let ordinal =
+                usize::try_from(column.ordinal).map_err(|_| RuntimeError::IdentityExhausted)?;
+            let table = self
+                .lock_tables()?
+                .get(&descriptor.object_id)
+                .cloned()
+                .ok_or_else(|| RuntimeError::TableNotFound(table_name.to_owned()))?;
+            let mut rows_by_reference = BTreeMap::<VectorReference, Vec<RowId>>::new();
+            let authorized_vectors = authorized
+                .try_filter_map_unscored(|entry| {
+                    let row = table.get(snapshot, entry.identity)?;
+                    match row.values.get(ordinal) {
+                        Some(StoredValue::Vector(reference)) => {
+                            rows_by_reference
+                                .entry(*reference)
+                                .or_default()
+                                .push(entry.identity);
+                            Ok(Some(*reference))
+                        }
+                        Some(StoredValue::Null) if column.nullable => Ok(None),
+                        _ => Err(RuntimeError::CandidateSourceMismatch),
+                    }
+                })
+                .map_err(|error| match error {
+                    CandidateMapError::Mapping(error) => error,
+                    CandidateMapError::CandidateSet(error) => error.into(),
+                })?;
+            let report = self.search_authorized_vectors(
+                vector_type,
+                vector_query,
+                options.candidate_depth,
+                options.ef_search,
+                &authorized_vectors,
+            )?;
+            for scored in &report.matches {
+                let vector_candidate = report
+                    .candidates
+                    .get(scored.reference)
+                    .ok_or(RuntimeError::CandidateSourceMismatch)?;
+                let rows = rows_by_reference
+                    .get(&scored.reference)
+                    .ok_or(RuntimeError::CandidateSourceMismatch)?;
+                for row_id in rows {
+                    let source = authorized
+                        .get(*row_id)
+                        .ok_or(RuntimeError::CandidateSourceMismatch)?;
+                    let mut scores = source.scores.clone();
+                    scores.extend_from_slice(&vector_candidate.scores);
+                    ranked_vectors.push(Candidate {
+                        identity: *row_id,
+                        evidence: source.evidence.union(vector_candidate.evidence),
+                        scores,
+                    });
+                }
+            }
+            ranked_vectors.truncate(options.candidate_depth.min(ranked_vectors.len()));
+            Some(report)
+        } else {
+            None
+        };
+
+        let mut sources = Vec::with_capacity(2);
+        if options.text_weight > 0.0 {
+            sources.push(RankedCandidateSource {
+                source_id: FULL_TEXT_RANK_SOURCE,
+                weight: options.text_weight,
+                candidates: &ranked_text,
+            });
+        }
+        if options.vector_weight > 0.0 {
+            sources.push(RankedCandidateSource {
+                source_id: VECTOR_RANK_SOURCE,
+                weight: options.vector_weight,
+                candidates: &ranked_vectors,
+            });
+        }
+        let fusion = reciprocal_rank_fusion(sources, options.rank_constant, options.k)?;
+        Ok(GovernedHybridSearchReport {
+            authorization: CandidateAuthorizationReport {
+                policy_generation: authorized.policy_generation(),
+                candidates_authorized: authorized.len(),
+            },
+            full_text,
+            vector,
+            fusion,
+        })
     }
 
     /// Builds a single-column secondary index and publishes it durably.
@@ -547,6 +1908,35 @@ impl TransactionalRuntime {
         Ok(lower(&bound))
     }
 
+    /// Prepares SQL and attaches one authorization-certified table scope.
+    ///
+    /// The scope is installed immediately above the unique matching table scan,
+    /// below structured filters and all semantic operators. This is the public
+    /// security boundary required by SQL hybrid retrieval.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] when SQL fails, the table is absent, or the plan
+    /// does not contain exactly one eligible scan of the selected table.
+    pub fn prepare_authorized(
+        &self,
+        sql: &str,
+        table_name: &str,
+        candidates: &AuthorizedCandidateSet<RowId>,
+    ) -> Result<LogicalPlan, RuntimeError> {
+        let table_id = self
+            .lock_catalog()?
+            .as_ref()
+            .and_then(|catalog| catalog.table(table_name))
+            .map(|table| table.object_id)
+            .ok_or_else(|| RuntimeError::TableNotFound(table_name.to_owned()))?;
+        let mut plan = self.prepare(sql)?;
+        if attach_authorized_scan(&mut plan.root, table_id, candidates) != 1 {
+            return Err(RuntimeError::CandidateSourceMismatch);
+        }
+        Ok(plan)
+    }
+
     /// Parses, binds, logically plans, and selects physical execution for SQL.
     ///
     /// # Errors
@@ -554,6 +1944,45 @@ impl TransactionalRuntime {
     /// Returns [`RuntimeError`] for lexical, grammar, catalog, name, or type failures.
     pub fn prepare_physical(&self, sql: &str) -> Result<PhysicalPlan, RuntimeError> {
         self.prepare_physical_with_statistics(sql, self)
+    }
+
+    /// Prepares an authorization-certified physical SQL plan using runtime statistics.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] for SQL, authorization-scope, or planning failures.
+    pub fn prepare_physical_authorized(
+        &self,
+        sql: &str,
+        table_name: &str,
+        candidates: &AuthorizedCandidateSet<RowId>,
+    ) -> Result<PhysicalPlan, RuntimeError> {
+        self.prepare_physical_authorized_with_statistics(sql, table_name, candidates, self)
+    }
+
+    /// Prepares an authorization-certified physical plan with supplied statistics.
+    ///
+    /// Runtime-owned index evidence remains authoritative; supplied statistics
+    /// are accepted only for their exact bound table and schema version.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] for SQL, authorization-scope, or malformed-statistics failures.
+    pub fn prepare_physical_authorized_with_statistics(
+        &self,
+        sql: &str,
+        table_name: &str,
+        candidates: &AuthorizedCandidateSet<RowId>,
+        statistics: &impl StatisticsProvider,
+    ) -> Result<PhysicalPlan, RuntimeError> {
+        let logical = self.prepare_authorized(sql, table_name, candidates)?;
+        Ok(physicalize_with_statistics(
+            &logical,
+            &RuntimePlanningProvider {
+                runtime: self,
+                statistics,
+            },
+        )?)
     }
 
     /// Plans SQL using caller-supplied statistics plus runtime-validated index evidence.
@@ -759,12 +2188,22 @@ impl TransactionalRuntime {
             .filter(|index| index.table_id == table_id)
             .map(|index| index.object_id)
             .collect();
+        let full_text_index_ids: Vec<_> = next
+            .full_text_indexes
+            .iter()
+            .filter(|index| index.table_id == table_id)
+            .map(|index| index.object_id)
+            .collect();
         next.tables.retain(|table| table.object_id != table_id);
         next.statistics
             .retain(|statistics| statistics.table_id != table_id);
         next.indexes.retain(|index| index.table_id != table_id);
+        next.full_text_indexes
+            .retain(|index| index.table_id != table_id);
         next.objects.retain(|object| {
-            object.object_id != table_id && !index_ids.contains(&object.object_id)
+            object.object_id != table_id
+                && !index_ids.contains(&object.object_id)
+                && !full_text_index_ids.contains(&object.object_id)
         });
         next.generation = next
             .generation
@@ -1143,13 +2582,33 @@ impl TransactionalRuntime {
     /// # Errors
     ///
     /// Returns [`RuntimeError`] on the first authoritative integrity failure.
+    #[allow(clippy::too_many_lines)] // Ordered full-graph validation is intentionally linear.
     pub fn deep_integrity_check(&self) -> Result<DeepIntegrityReport, RuntimeError> {
         let _serial = self.lock_catalog_serial()?;
         let catalog = self.lock_catalog()?.clone().unwrap_or_else(empty_catalog);
         catalog.validate()?;
         let allocation = self.pool.allocation_snapshot()?;
+        let derived_pages: HashSet<_> = catalog
+            .objects
+            .iter()
+            .filter(|object| {
+                matches!(
+                    object.kind,
+                    ObjectKind::HnswIndex | ObjectKind::FullTextIndex
+                )
+            })
+            .flat_map(|object| object.pages.iter().copied())
+            .collect();
+        let mut corrupt_derived_pages = HashSet::new();
         for page_number in 0..allocation.page_count {
-            drop(self.pool.pin(PageId(page_number))?);
+            let page_id = PageId(page_number);
+            match self.pool.pin(page_id) {
+                Ok(page) => drop(page),
+                Err(_) if derived_pages.contains(&page_id) => {
+                    corrupt_derived_pages.insert(page_id);
+                }
+                Err(error) => return Err(error.into()),
+            }
         }
         let tables = self.lock_tables()?;
         let indexes = self.lock_indexes()?;
@@ -1179,6 +2638,99 @@ impl TransactionalRuntime {
                 .ok_or_else(|| RuntimeError::IndexNotFound(index.name.clone()))?;
             runtime_index.check_integrity()?;
             protected.extend(runtime_index.reachable_pages()?);
+        }
+        for segment in &catalog.vector_segments {
+            let owner = catalog
+                .objects
+                .iter()
+                .find(|object| object.object_id == segment.object_id)
+                .ok_or(RuntimeError::IntegrityViolation(
+                    "vector segment has no ownership descriptor",
+                ))?;
+            let (records, pages) = open_segment(&self.pool, segment.root)?;
+            let mut pages = pages;
+            pages.sort_unstable();
+            if records.is_empty()
+                || records.iter().any(|record| {
+                    record.reference().segment_id() != segment.object_id.get()
+                        || record.vector_type() != segment.vector_type
+                })
+                || pages != owner.pages
+            {
+                return Err(RuntimeError::IntegrityViolation(
+                    "vector segment disagrees with catalog ownership",
+                ));
+            }
+        }
+        let mut hnsw_indexes_checked = 0;
+        let mut corrupt_hnsw_indexes = 0;
+        for index in &catalog.hnsw_indexes {
+            let owner = catalog
+                .objects
+                .iter()
+                .find(|object| object.object_id == index.object_id)
+                .ok_or(RuntimeError::IntegrityViolation(
+                    "HNSW index has no ownership descriptor",
+                ))?;
+            let segment = catalog
+                .vector_segments
+                .iter()
+                .find(|segment| segment.object_id == index.segment_id)
+                .ok_or(RuntimeError::IntegrityViolation(
+                    "HNSW index has no source vector segment",
+                ))?;
+            let corrupt = owner
+                .pages
+                .iter()
+                .any(|page| corrupt_derived_pages.contains(page))
+                || match open_graph(&self.pool, index.root) {
+                    Ok((graph, mut pages)) => {
+                        pages.sort_unstable();
+                        let source = open_segment(&self.pool, segment.root)?;
+                        pages != owner.pages
+                            || !hnsw_matches_source(&graph, index, segment, &source.0)
+                    }
+                    Err(_) => true,
+                };
+            if corrupt {
+                corrupt_hnsw_indexes += 1;
+            } else {
+                hnsw_indexes_checked += 1;
+            }
+        }
+        let mut full_text_indexes_checked = 0;
+        let mut corrupt_full_text_indexes = 0;
+        for index in &catalog.full_text_indexes {
+            let owner = catalog
+                .objects
+                .iter()
+                .find(|object| object.object_id == index.object_id)
+                .ok_or(RuntimeError::IntegrityViolation(
+                    "full-text index has no ownership descriptor",
+                ))?;
+            let table = catalog
+                .tables
+                .iter()
+                .find(|table| table.object_id == index.table_id)
+                .ok_or(RuntimeError::IntegrityViolation(
+                    "full-text index has no source table",
+                ))?;
+            let corrupt = owner
+                .pages
+                .iter()
+                .any(|page| corrupt_derived_pages.contains(page))
+                || match open_full_text_segment(&self.pool, index.root) {
+                    Ok((segment, mut pages)) => {
+                        pages.sort_unstable();
+                        pages != owner.pages || !full_text_matches_source(&segment, index, table)
+                    }
+                    Err(_) => true,
+                };
+            if corrupt {
+                corrupt_full_text_indexes += 1;
+            } else {
+                full_text_indexes_checked += 1;
+            }
         }
         if allocation
             .free_pages
@@ -1217,6 +2769,11 @@ impl TransactionalRuntime {
             pages_checked: allocation.page_count,
             tables_checked: catalog.tables.len(),
             indexes_checked: catalog.indexes.len(),
+            vector_segments_checked: catalog.vector_segments.len(),
+            hnsw_indexes_checked,
+            corrupt_hnsw_indexes,
+            full_text_indexes_checked,
+            corrupt_full_text_indexes,
             index_entries_checked,
             checkpoint_lsn,
             reclaimable_orphan_pages,
@@ -1529,7 +3086,123 @@ fn empty_catalog() -> SystemCatalogSnapshot {
         tables: Vec::new(),
         indexes: Vec::new(),
         statistics: Vec::new(),
+        vector_segments: Vec::new(),
+        hnsw_indexes: Vec::new(),
+        full_text_indexes: Vec::new(),
     }
+}
+
+fn validate_hybrid_options(options: HybridSearchOptions) -> Result<(), RuntimeError> {
+    if options.k == 0 {
+        return Err(CandidateSetError::ZeroK.into());
+    }
+    if options.candidate_depth < options.k || options.candidate_depth > MAX_CANDIDATES {
+        return Err(CandidateSetError::InvalidLimit.into());
+    }
+    if !options.text_weight.is_finite()
+        || options.text_weight < 0.0
+        || !options.vector_weight.is_finite()
+        || options.vector_weight < 0.0
+    {
+        return Err(CandidateSetError::InvalidFusionWeight.into());
+    }
+    let total_weight = options.text_weight + options.vector_weight;
+    if !total_weight.is_finite() || total_weight <= 0.0 {
+        return Err(CandidateSetError::InvalidFusionWeight.into());
+    }
+    if !options.rank_constant.is_finite() || options.rank_constant <= 0.0 {
+        return Err(CandidateSetError::InvalidRankConstant.into());
+    }
+    if options.vector_weight > 0.0
+        && (options.ef_search < options.candidate_depth || options.ef_search > MAX_SEARCH_EF)
+    {
+        return Err(HnswError::InvalidSearchParameters.into());
+    }
+    Ok(())
+}
+
+fn hnsw_matches_source(
+    graph: &HnswGraph,
+    index: &HnswIndexDescriptor,
+    segment: &VectorSegmentDescriptor,
+    records: &[VectorRecord],
+) -> bool {
+    graph.index_id == index.object_id.get()
+        && graph.segment_id == segment.object_id.get()
+        && graph.source_root == segment.root
+        && graph.source_root == index.source_root
+        && graph.vector_type == segment.vector_type
+        && graph.vector_type == index.vector_type
+        && graph.parameters.m == index.m
+        && graph.parameters.ef_construction == index.ef_construction
+        && graph.build_generation == index.build_generation
+        && graph.applied_commit_sequence == index.applied_commit_sequence
+        && graph.nodes.len() == records.len()
+        && graph
+            .nodes
+            .iter()
+            .zip(records)
+            .all(|(node, record)| node.reference == record.reference())
+}
+
+fn full_text_matches_source(
+    segment: &FullTextSegment,
+    index: &FullTextIndexDescriptor,
+    table: &TableDescriptor,
+) -> bool {
+    segment.metadata.index_id == index.object_id.get()
+        && segment.metadata.table_id == table.object_id.get()
+        && segment.metadata.column_id == index.column_id.get()
+        && segment.metadata.schema_version == table.schema_version
+        && segment.metadata.schema_version == index.schema_version
+        && segment.metadata.build_generation == index.build_generation
+        && segment.metadata.applied_commit_sequence == index.applied_commit_sequence
+        && segment.index.tokenizer_version() == index.tokenizer_version
+}
+
+fn vector_candidate_set(
+    matches: &[coheryn_vector::ScoredVector],
+    evidence: CandidateEvidence,
+) -> Result<CandidateSet<VectorReference>, CandidateSetError> {
+    CandidateSet::new(
+        matches
+            .iter()
+            .map(|scored| {
+                Ok(
+                    Candidate::new(scored.reference, evidence).with_score(CandidateScore::new(
+                        VECTOR_DISTANCE_CHANNEL,
+                        scored.distance,
+                    )?),
+                )
+            })
+            .collect::<Result<Vec<_>, CandidateSetError>>()?,
+    )
+}
+
+fn authorized_vector_candidate_set(
+    matches: &[coheryn_vector::ScoredVector],
+    producer: CandidateEvidence,
+    authorized: &AuthorizedCandidateSet<VectorReference>,
+) -> Result<CandidateSet<VectorReference>, CandidateSetError> {
+    CandidateSet::new(
+        matches
+            .iter()
+            .map(|scored| {
+                let evidence = authorized
+                    .entries()
+                    .binary_search_by_key(&scored.reference, |entry| entry.identity)
+                    .ok()
+                    .and_then(|index| authorized.entries().get(index))
+                    .map_or(producer, |entry| entry.evidence.union(producer));
+                Ok(
+                    Candidate::new(scored.reference, evidence).with_score(CandidateScore::new(
+                        VECTOR_DISTANCE_CHANNEL,
+                        scored.distance,
+                    )?),
+                )
+            })
+            .collect::<Result<Vec<_>, CandidateSetError>>()?,
+    )
 }
 
 fn build_table_descriptor(
@@ -1672,6 +3345,7 @@ fn stored_value_size(value: &StoredValue) -> Result<u64, RuntimeError> {
             .checked_add(value.len())
             .ok_or(RuntimeError::IdentityExhausted)?,
         StoredValue::Overflow(_) => 17,
+        StoredValue::Vector(_) => 25,
     };
     u64::try_from(size).map_err(|_| RuntimeError::IdentityExhausted)
 }
@@ -1707,12 +3381,45 @@ pub enum RuntimeError {
     IndexCodec(IndexCodecError),
     /// Backup bundle creation or restore failure.
     Backup(BackupError),
+    /// Authoritative vector record or segment failure.
+    Vector(VectorSegmentError),
+    /// Authoritative exact vector scan failure.
+    VectorScan(VectorScanError),
+    /// HNSW graph construction or persistence failure.
+    Hnsw(HnswError),
+    /// Full-text tokenization, indexing, or BM25 failure.
+    FullText(FullTextError),
+    /// Full-text immutable-segment persistence failure.
+    FullTextPersistence(FullTextPersistenceError),
+    /// Candidate construction, composition, or authorization failure.
+    Candidate(CandidateSetError),
     /// Requested table name is absent from the current catalog.
     TableNotFound(String),
     /// Requested column is absent from its table.
     ColumnNotFound(String),
     /// Requested index name is absent from the current catalog.
     IndexNotFound(String),
+    /// Referenced vector segment identity is absent from the current catalog.
+    VectorNotFound(u64),
+    /// Referenced vector generation is absent from its authoritative segment.
+    VectorGenerationNotFound(VectorReference),
+    /// Referenced vector segment has no HNSW index to remove.
+    HnswIndexNotFound(u64),
+    /// Requested table/column has no full-text index to remove.
+    FullTextIndexNotFound(String),
+    /// Full-text indexing requires a text column.
+    FullTextRequiresTextColumn(String),
+    /// Full-text query field and selected source column disagree.
+    FullTextSourceMismatch,
+    /// Authorized candidates disagree with the selected table/vector source.
+    CandidateSourceMismatch,
+    /// Replacement was based on an obsolete vector generation.
+    StaleVectorGeneration {
+        /// Caller-provided generation.
+        requested: VectorReference,
+        /// Latest generation currently published for the logical vector.
+        latest: VectorReference,
+    },
     /// Index names are unique under unquoted-name semantics.
     IndexAlreadyExists(String),
     /// Existing rows violate a requested unique index.
@@ -1761,9 +3468,53 @@ impl fmt::Display for RuntimeError {
             Self::Index(source) => source.fmt(formatter),
             Self::IndexCodec(source) => source.fmt(formatter),
             Self::Backup(source) => source.fmt(formatter),
+            Self::Vector(source) => source.fmt(formatter),
+            Self::VectorScan(source) => source.fmt(formatter),
+            Self::Hnsw(source) => source.fmt(formatter),
+            Self::FullText(source) => source.fmt(formatter),
+            Self::FullTextPersistence(source) => source.fmt(formatter),
+            Self::Candidate(source) => source.fmt(formatter),
             Self::TableNotFound(name) => write!(formatter, "table '{name}' does not exist"),
             Self::ColumnNotFound(name) => write!(formatter, "column '{name}' does not exist"),
             Self::IndexNotFound(name) => write!(formatter, "index '{name}' does not exist"),
+            Self::VectorNotFound(segment) => {
+                write!(formatter, "vector segment {segment} does not exist")
+            }
+            Self::VectorGenerationNotFound(reference) => write!(
+                formatter,
+                "vector {} generation {} is absent from segment {}",
+                reference.vector_id().get(),
+                reference.generation(),
+                reference.segment_id()
+            ),
+            Self::HnswIndexNotFound(segment) => {
+                write!(formatter, "vector segment {segment} has no HNSW index")
+            }
+            Self::FullTextIndexNotFound(column) => {
+                write!(formatter, "column '{column}' has no full-text index")
+            }
+            Self::FullTextRequiresTextColumn(column) => {
+                write!(formatter, "column '{column}' is not text-indexable")
+            }
+            Self::FullTextSourceMismatch => {
+                write!(
+                    formatter,
+                    "full-text query field disagrees with its source column"
+                )
+            }
+            Self::CandidateSourceMismatch => {
+                write!(
+                    formatter,
+                    "authorized candidates disagree with their retrieval source"
+                )
+            }
+            Self::StaleVectorGeneration { requested, latest } => write!(
+                formatter,
+                "vector {} replacement generation {} is stale; latest is {}",
+                requested.vector_id().get(),
+                requested.generation(),
+                latest.generation()
+            ),
             Self::IndexAlreadyExists(name) => write!(formatter, "index '{name}' already exists"),
             Self::UniqueIndexBuild(name) => {
                 write!(
@@ -1819,6 +3570,12 @@ impl Error for RuntimeError {
             Self::Index(source) => Some(source),
             Self::IndexCodec(source) => Some(source),
             Self::Backup(source) => Some(source),
+            Self::Vector(source) => Some(source),
+            Self::VectorScan(source) => Some(source),
+            Self::Hnsw(source) => Some(source),
+            Self::FullText(source) => Some(source),
+            Self::FullTextPersistence(source) => Some(source),
+            Self::Candidate(source) => Some(source),
             Self::Sql(source) => Some(source),
             Self::Planning(source) => Some(source),
             Self::Statistics(source) => Some(source),
@@ -1826,6 +3583,14 @@ impl Error for RuntimeError {
             Self::TableNotFound(_)
             | Self::ColumnNotFound(_)
             | Self::IndexNotFound(_)
+            | Self::VectorNotFound(_)
+            | Self::VectorGenerationNotFound(_)
+            | Self::HnswIndexNotFound(_)
+            | Self::FullTextIndexNotFound(_)
+            | Self::FullTextRequiresTextColumn(_)
+            | Self::FullTextSourceMismatch
+            | Self::CandidateSourceMismatch
+            | Self::StaleVectorGeneration { .. }
             | Self::IndexAlreadyExists(_)
             | Self::UniqueIndexBuild(_)
             | Self::IndexHeapMismatch(_)
@@ -1894,6 +3659,36 @@ impl From<IndexCodecError> for RuntimeError {
 impl From<BackupError> for RuntimeError {
     fn from(value: BackupError) -> Self {
         Self::Backup(value)
+    }
+}
+impl From<VectorSegmentError> for RuntimeError {
+    fn from(value: VectorSegmentError) -> Self {
+        Self::Vector(value)
+    }
+}
+impl From<VectorScanError> for RuntimeError {
+    fn from(value: VectorScanError) -> Self {
+        Self::VectorScan(value)
+    }
+}
+impl From<HnswError> for RuntimeError {
+    fn from(value: HnswError) -> Self {
+        Self::Hnsw(value)
+    }
+}
+impl From<FullTextError> for RuntimeError {
+    fn from(value: FullTextError) -> Self {
+        Self::FullText(value)
+    }
+}
+impl From<FullTextPersistenceError> for RuntimeError {
+    fn from(value: FullTextPersistenceError) -> Self {
+        Self::FullTextPersistence(value)
+    }
+}
+impl From<CandidateSetError> for RuntimeError {
+    fn from(value: CandidateSetError) -> Self {
+        Self::Candidate(value)
     }
 }
 impl From<Diagnostic> for RuntimeError {
@@ -1967,6 +3762,92 @@ impl DirectContext for RuntimeDirectContext<'_> {
         self.runtime
             .lookup_index_object(index_id, self.snapshot, value)
             .map_err(execution_context)
+    }
+
+    fn hybrid_search(
+        &self,
+        request: &BoundHybridSearch,
+        authorized: &AuthorizedCandidateSet<RowId>,
+    ) -> Result<Vec<DirectRow>, ExecutionError> {
+        let catalog = self
+            .runtime
+            .lock_catalog()
+            .map_err(execution_context)?
+            .clone()
+            .unwrap_or_else(empty_catalog);
+        let table_descriptor = catalog
+            .tables
+            .iter()
+            .find(|table| table.object_id == request.table_id)
+            .cloned()
+            .ok_or_else(|| ExecutionError::Context("hybrid source table is absent".into()))?;
+        let text_column = table_descriptor
+            .columns
+            .iter()
+            .find(|column| column.column_id == request.text_column_id)
+            .ok_or_else(|| ExecutionError::Context("hybrid text column is absent".into()))?;
+        let vector_column = table_descriptor
+            .columns
+            .iter()
+            .find(|column| column.column_id == request.vector_column_id)
+            .ok_or_else(|| ExecutionError::Context("hybrid vector column is absent".into()))?;
+        if text_column.logical_type != LogicalType::Text
+            || vector_column.logical_type != LogicalType::Vector(request.vector_type)
+        {
+            return Err(ExecutionError::Context(
+                "hybrid source types changed after binding".into(),
+            ));
+        }
+        let query = FullTextQuery {
+            field_id: FieldId::new(text_column.column_id.get())
+                .ok_or_else(|| ExecutionError::Context("invalid hybrid field identity".into()))?,
+            text: request.text_query.clone(),
+            mode: SearchMode::Token,
+            k: request.candidate_depth,
+            bm25: Bm25Parameters::default(),
+        };
+        let report = self
+            .runtime
+            .search_hybrid(
+                &table_descriptor.name,
+                &text_column.name,
+                &vector_column.name,
+                self.snapshot,
+                &query,
+                request.vector_type,
+                &request.vector_query,
+                authorized,
+                HybridSearchOptions {
+                    k: request.k,
+                    candidate_depth: request.candidate_depth,
+                    ef_search: request.ef_search,
+                    text_weight: request.text_weight,
+                    vector_weight: request.vector_weight,
+                    rank_constant: request.rank_constant,
+                },
+            )
+            .map_err(execution_context)?;
+        let table = self
+            .runtime
+            .lock_tables()
+            .map_err(execution_context)?
+            .get(&request.table_id)
+            .cloned()
+            .ok_or_else(|| ExecutionError::Context("hybrid source table is not open".into()))?;
+        report
+            .fusion
+            .top_k
+            .into_iter()
+            .map(|candidate| {
+                let row = table
+                    .get(self.snapshot, candidate.identity)
+                    .map_err(execution_context)?;
+                Ok(DirectRow {
+                    row_id: candidate.identity.get(),
+                    values: scalar_values(&row.values)?,
+                })
+            })
+            .collect()
     }
 
     fn insert(
@@ -2353,6 +4234,55 @@ impl RuntimeDirectContext<'_> {
     }
 }
 
+fn attach_authorized_scan(
+    operator: &mut coheryn_sql::LogicalOperator,
+    table_id: ObjectId,
+    candidates: &AuthorizedCandidateSet<RowId>,
+) -> usize {
+    use coheryn_sql::LogicalOperator;
+
+    match operator {
+        LogicalOperator::TableScan {
+            table_id: scan_table_id,
+        } if *scan_table_id == table_id => {
+            let scan = operator.clone();
+            *operator = LogicalOperator::CandidateFilter {
+                input: Box::new(scan),
+                candidates: candidates.clone(),
+            };
+            1
+        }
+        LogicalOperator::Filter { input, .. }
+        | LogicalOperator::HybridSearch { input, .. }
+        | LogicalOperator::Project { input, .. }
+        | LogicalOperator::Distinct { input }
+        | LogicalOperator::Aggregate { input, .. }
+        | LogicalOperator::Sort { input, .. }
+        | LogicalOperator::Limit { input, .. }
+        | LogicalOperator::Insert { input, .. }
+        | LogicalOperator::Update { input, .. }
+        | LogicalOperator::Delete { input, .. } => {
+            attach_authorized_scan(input, table_id, candidates)
+        }
+        LogicalOperator::Join { left, right, .. } => {
+            attach_authorized_scan(left, table_id, candidates)
+                + attach_authorized_scan(right, table_id, candidates)
+        }
+        LogicalOperator::Explain { plan, .. } => {
+            attach_authorized_scan(&mut plan.root, table_id, candidates)
+        }
+        LogicalOperator::TableScan { .. }
+        | LogicalOperator::Values { .. }
+        | LogicalOperator::CandidateFilter { .. }
+        | LogicalOperator::CreateTable { .. }
+        | LogicalOperator::CreateIndex { .. }
+        | LogicalOperator::DropTable { .. }
+        | LogicalOperator::DropIndex { .. }
+        | LogicalOperator::TransactionControl(_)
+        | LogicalOperator::Administration(_) => 0,
+    }
+}
+
 fn scalar_value(value: StoredValue) -> Result<ScalarValue, ExecutionError> {
     match value {
         StoredValue::Null => Ok(ScalarValue::Null),
@@ -2365,6 +4295,7 @@ fn scalar_value(value: StoredValue) -> Result<ScalarValue, ExecutionError> {
         StoredValue::Overflow(_) => Err(ExecutionError::Context(
             "out-of-line values require overflow materialization".into(),
         )),
+        StoredValue::Vector(reference) => Ok(ScalarValue::Vector(reference)),
     }
 }
 
@@ -2421,8 +4352,9 @@ mod tests {
     use coheryn_mvcc::IsolationLevel;
     use coheryn_page::PageType;
     use coheryn_sql::{
-        physicalize, physicalize_with_statistics, CardinalityEstimate, JoinMethod, LogicalOperator,
-        PhysicalOperator, StatisticsProvider, TableStatistics,
+        physicalize, physicalize_with_statistics, render_physical_plan, CardinalityEstimate,
+        HybridCandidateStrategy, JoinMethod, LogicalOperator, PhysicalOperator, StatisticsProvider,
+        TableStatistics,
     };
 
     fn execute_write(
@@ -3051,13 +4983,9 @@ mod tests {
             .begin(IsolationLevel::Snapshot)
             .unwrap();
         let cancellation = CancellationToken::default();
+        let parameters = Parameters::default();
         let direct = runtime
-            .execute(
-                &plan,
-                reader.snapshot,
-                &Parameters::default(),
-                &cancellation,
-            )
+            .execute(&plan, reader.snapshot, &parameters, &cancellation)
             .unwrap();
         assert_eq!(
             direct
@@ -4467,6 +6395,103 @@ mod tests {
     }
 
     #[test]
+    fn sql_hybrid_search_binds_costs_explains_and_requires_authorization() {
+        let directory = tempfile::tempdir().unwrap();
+        let runtime =
+            TransactionalRuntime::create(directory.path().join("hybrid-plan.coh")).unwrap();
+        let vector_type = VectorType::new(
+            coheryn_vector::VectorElementType::F32,
+            2,
+            coheryn_vector::DistanceMetric::SquaredEuclidean,
+            coheryn_vector::NormalizationPolicy::Unrestricted,
+            coheryn_vector::VectorSpaceId::new([13; 32]).unwrap(),
+        )
+        .unwrap();
+        let table = runtime
+            .create_table(
+                "documents",
+                vec![
+                    ColumnDefinition {
+                        name: "body".into(),
+                        logical_type: LogicalType::Text,
+                        nullable: false,
+                    },
+                    ColumnDefinition {
+                        name: "embedding".into(),
+                        logical_type: LogicalType::Vector(vector_type),
+                        nullable: false,
+                    },
+                ],
+            )
+            .unwrap();
+        drop(table);
+        let query = "SELECT body FROM documents SEARCH HYBRID (\
+                     TEXT_COLUMN = body, VECTOR_COLUMN = embedding, TEXT_QUERY = 'alpha', \
+                     VECTOR_QUERY = (0.1, 0.2), TEXT_WEIGHT = 0.4, VECTOR_WEIGHT = 0.6, \
+                     CANDIDATE_DEPTH = 20, EF_SEARCH = 64, RANK_CONSTANT = 60) LIMIT 5";
+        let physical = runtime.prepare_physical(query).unwrap();
+        assert_eq!(physical.estimated_rows, CardinalityEstimate::Known(5));
+        assert_eq!(physical.execution_mode, ExecutionMode::Batch);
+        let PhysicalOperator::Project { input, .. } = &physical.root else {
+            panic!("hybrid plan must project ranked source rows");
+        };
+        let PhysicalOperator::HybridSearch {
+            request,
+            method,
+            strategy,
+            evidence,
+            ..
+        } = input.as_ref()
+        else {
+            panic!("projection input must be hybrid retrieval");
+        };
+        assert_eq!(
+            *method,
+            coheryn_sql::HybridSearchMethod::WeightedReciprocalRank
+        );
+        assert_eq!(request.k, 5);
+        assert_eq!(request.candidate_depth, 20);
+        assert_eq!(*strategy, HybridCandidateStrategy::StructuredFirst);
+        assert_eq!(evidence.authorization, None);
+        assert_eq!(evidence.table_rows, CardinalityEstimate::Unknown);
+
+        let reader = runtime
+            .transactions()
+            .begin(IsolationLevel::Snapshot)
+            .unwrap();
+        assert!(matches!(
+            runtime.execute(
+                &runtime.prepare(query).unwrap(),
+                reader.snapshot,
+                &Parameters::default(),
+                &CancellationToken::default(),
+            ),
+            Err(RuntimeError::Execution(
+                ExecutionError::MissingAuthorizationScope
+            ))
+        ));
+        let explain = runtime
+            .execute(
+                &runtime.prepare(&format!("EXPLAIN {query}")).unwrap(),
+                reader.snapshot,
+                &Parameters::default(),
+                &CancellationToken::default(),
+            )
+            .unwrap();
+        runtime.transactions().abort(reader).unwrap();
+        assert!(explain.rows.iter().any(|row| {
+            matches!(
+                row.values.as_slice(),
+                [ScalarValue::Text(section), ScalarValue::Text(detail)]
+                    if section == "plan"
+                        && detail.contains("HybridSearch method=WeightedReciprocalRank")
+                        && detail.contains("k=5 candidate_depth=20 ef_search=64")
+                        && detail.contains("authorization=required")
+            )
+        }));
+    }
+
+    #[test]
     fn aborted_sql_insert_remains_invisible() {
         let directory = tempfile::tempdir().unwrap();
         let runtime = TransactionalRuntime::create(directory.path().join("dml-abort.coh")).unwrap();
@@ -4742,6 +6767,1170 @@ mod tests {
             row_count += batch.row_count;
         }
         assert_eq!(row_count, 20);
+        runtime.transactions().abort(reader).unwrap();
+    }
+
+    #[test]
+    fn catalog_owned_vector_reference_commits_survives_maintenance_and_reopens() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("vector-runtime.coh");
+        let runtime = TransactionalRuntime::create(&path).unwrap();
+        let vector_type = VectorType::new(
+            coheryn_vector::VectorElementType::F32,
+            4_096,
+            coheryn_vector::DistanceMetric::Cosine,
+            coheryn_vector::NormalizationPolicy::Unrestricted,
+            coheryn_vector::VectorSpaceId::new([6; 32]).unwrap(),
+        )
+        .unwrap();
+        let expected = DenseVector::from_f32(&vec![0.125; 4_096]).unwrap();
+        let published = runtime
+            .create_vector_record(vector_type, [8; 32], expected.clone())
+            .unwrap();
+        assert!(published.pages.len() > 1);
+        let table = runtime
+            .create_table(
+                "embeddings",
+                vec![ColumnDefinition {
+                    name: "value".into(),
+                    logical_type: LogicalType::Vector(vector_type),
+                    nullable: false,
+                }],
+            )
+            .unwrap();
+        let writer = runtime
+            .transactions()
+            .begin(IsolationLevel::Snapshot)
+            .unwrap();
+        table
+            .insert(
+                writer,
+                RowMetadata::default(),
+                &[StoredValue::Vector(published.reference)],
+            )
+            .unwrap();
+        runtime.transactions().commit(writer).unwrap();
+        runtime
+            .maintain_catalog(MaintenanceOptions::default())
+            .unwrap();
+        drop(table);
+        drop(runtime);
+
+        let reopened = TransactionalRuntime::open(&path).unwrap();
+        let record = reopened.open_vector_record(published.reference).unwrap();
+        assert_eq!(record.vector(), &expected);
+        assert_eq!(record.vector_type(), vector_type);
+        let search = reopened
+            .exact_vector_search(vector_type, &expected, 1)
+            .unwrap();
+        assert_eq!(search.records_scanned, 1);
+        assert_eq!(search.pages_scanned, published.pages.len());
+        assert_eq!(
+            search.matches,
+            vec![coheryn_vector::ScoredVector {
+                reference: published.reference,
+                distance: 0.0,
+            }]
+        );
+        let catalog = reopened.system_catalog().unwrap().unwrap();
+        assert_eq!(catalog.snapshot().vector_segments.len(), 1);
+        assert!(published
+            .pages
+            .iter()
+            .all(|page| catalog.protected_pages().contains(page)));
+        let table = reopened.open_table("embeddings").unwrap();
+        let reader = reopened
+            .transactions()
+            .begin(IsolationLevel::Snapshot)
+            .unwrap();
+        let rows = table.scan(reader.snapshot).unwrap();
+        assert_eq!(
+            rows[0].1.values,
+            vec![StoredValue::Vector(published.reference)]
+        );
+        reopened.transactions().abort(reader).unwrap();
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // One end-to-end generation-retention lifecycle fixture.
+    fn packed_vector_generations_compact_only_after_physical_references_retire() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("vector-pack.coh");
+        let runtime = TransactionalRuntime::create(&path).unwrap();
+        let vector_type = VectorType::new(
+            coheryn_vector::VectorElementType::F32,
+            2,
+            coheryn_vector::DistanceMetric::SquaredEuclidean,
+            coheryn_vector::NormalizationPolicy::Unrestricted,
+            coheryn_vector::VectorSpaceId::new([7; 32]).unwrap(),
+        )
+        .unwrap();
+        let first = runtime
+            .create_vector_record(
+                vector_type,
+                [1; 32],
+                DenseVector::from_f32(&[1.0, 0.0]).unwrap(),
+            )
+            .unwrap();
+        let second = runtime
+            .create_vector_record(
+                vector_type,
+                [2; 32],
+                DenseVector::from_f32(&[0.0, 1.0]).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(first.reference.segment_id(), second.reference.segment_id());
+        assert_ne!(first.reference.vector_id(), second.reference.vector_id());
+        assert_eq!(
+            runtime
+                .system_catalog()
+                .unwrap()
+                .unwrap()
+                .snapshot()
+                .vector_segments
+                .len(),
+            1
+        );
+
+        let table = runtime
+            .create_table(
+                "packed_embeddings",
+                vec![ColumnDefinition {
+                    name: "value".into(),
+                    logical_type: LogicalType::Vector(vector_type),
+                    nullable: false,
+                }],
+            )
+            .unwrap();
+        let writer = runtime
+            .transactions()
+            .begin(IsolationLevel::Snapshot)
+            .unwrap();
+        let row_id = table
+            .insert(
+                writer,
+                RowMetadata::default(),
+                &[StoredValue::Vector(first.reference)],
+            )
+            .unwrap();
+        runtime.transactions().commit(writer).unwrap();
+
+        let replacement = runtime
+            .replace_vector_record(
+                first.reference,
+                [3; 32],
+                DenseVector::from_f32(&[2.0, 0.0]).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            replacement.reference.vector_id(),
+            first.reference.vector_id()
+        );
+        assert_eq!(replacement.reference.generation(), 2);
+        assert!(matches!(
+            runtime.replace_vector_record(
+                first.reference,
+                [4; 32],
+                DenseVector::from_f32(&[3.0, 0.0]).unwrap(),
+            ),
+            Err(RuntimeError::StaleVectorGeneration { .. })
+        ));
+        let report = runtime.compact_vector_segments().unwrap();
+        assert_eq!(report.records_before, 3);
+        assert_eq!(report.generations_reclaimed, 0);
+
+        let writer = runtime
+            .transactions()
+            .begin(IsolationLevel::Snapshot)
+            .unwrap();
+        table
+            .update(
+                writer,
+                row_id,
+                RowMetadata::default(),
+                &[StoredValue::Vector(replacement.reference)],
+            )
+            .unwrap();
+        runtime.transactions().commit(writer).unwrap();
+        let report = runtime.compact_vector_segments().unwrap();
+        assert_eq!(report.generations_reclaimed, 0);
+
+        runtime
+            .vacuum(VacuumOptions {
+                pages_per_table: 128,
+                reclamation_page_budget: 128,
+                recycle_wal: false,
+            })
+            .unwrap();
+        let report = runtime.compact_vector_segments().unwrap();
+        assert_eq!(report.segments_rewritten, 1);
+        assert_eq!(report.generations_reclaimed, 1);
+        assert!(matches!(
+            runtime.open_vector_record(first.reference),
+            Err(RuntimeError::VectorGenerationNotFound(reference)) if reference == first.reference
+        ));
+        assert_eq!(
+            runtime
+                .open_vector_record(replacement.reference)
+                .unwrap()
+                .reference(),
+            replacement.reference
+        );
+        let search = runtime
+            .exact_vector_search(vector_type, &DenseVector::from_f32(&[0.0, 0.0]).unwrap(), 2)
+            .unwrap();
+        assert_eq!(search.records_scanned, 2);
+        drop(table);
+        drop(runtime);
+
+        let reopened = TransactionalRuntime::open(&path).unwrap();
+        assert_eq!(
+            reopened
+                .open_vector_record(replacement.reference)
+                .unwrap()
+                .reference(),
+            replacement.reference
+        );
+        assert_eq!(
+            reopened
+                .exact_vector_search(vector_type, &DenseVector::from_f32(&[0.0, 0.0]).unwrap(), 2,)
+                .unwrap()
+                .records_scanned,
+            2
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // One end-to-end derived-index lifecycle fixture.
+    fn hnsw_foundation_reopens_detects_staleness_and_quarantines_corruption() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("hnsw-foundation.coh");
+        let runtime = TransactionalRuntime::create(&path).unwrap();
+        let vector_type = VectorType::new(
+            coheryn_vector::VectorElementType::F32,
+            2,
+            coheryn_vector::DistanceMetric::SquaredEuclidean,
+            coheryn_vector::NormalizationPolicy::Unrestricted,
+            coheryn_vector::VectorSpaceId::new([9; 32]).unwrap(),
+        )
+        .unwrap();
+        for (source, values) in [
+            ([1; 32], [0.0, 0.0]),
+            ([2; 32], [1.0, 0.0]),
+            ([3; 32], [0.0, 1.0]),
+        ] {
+            runtime
+                .create_vector_record(vector_type, source, DenseVector::from_f32(&values).unwrap())
+                .unwrap();
+        }
+        let query = DenseVector::from_f32(&[0.1, 0.1]).unwrap();
+        let missing = runtime
+            .search_vectors_with_hnsw_fallback(vector_type, &query, 2)
+            .unwrap();
+        assert_eq!(missing.fallback, Some(HnswFallbackReason::Missing));
+        assert_eq!(missing.exact.as_ref().unwrap().records_scanned, 3);
+        let segment_id = runtime
+            .system_catalog()
+            .unwrap()
+            .unwrap()
+            .snapshot()
+            .vector_segments[0]
+            .object_id
+            .get();
+        let parameters = HnswParameters::new(16, 100).unwrap();
+        let first_build = runtime.build_hnsw_index(segment_id, parameters).unwrap();
+        assert_eq!(first_build.node_count, 3);
+        assert_eq!(first_build.build_generation, 1);
+        assert_eq!(
+            runtime
+                .search_vectors_with_hnsw_fallback(vector_type, &query, 2)
+                .unwrap()
+                .fallback,
+            None
+        );
+        drop(runtime);
+
+        let runtime = TransactionalRuntime::open(&path).unwrap();
+        let valid = runtime
+            .search_vectors_with_hnsw_fallback(vector_type, &query, 2)
+            .unwrap();
+        assert_eq!(valid.fallback, None);
+        assert!(valid.exact.is_none());
+        assert_eq!(valid.hnsw.len(), 1);
+        assert_eq!(valid.matches.len(), 2);
+        {
+            let mut catalog = runtime.lock_catalog().unwrap();
+            catalog.as_mut().unwrap().hnsw_indexes[0].state = HnswIndexState::Failed;
+        }
+        assert_eq!(
+            runtime
+                .search_vectors_with_hnsw_fallback(vector_type, &query, 2)
+                .unwrap()
+                .fallback,
+            Some(HnswFallbackReason::NonCurrent(HnswIndexState::Failed))
+        );
+        {
+            let mut catalog = runtime.lock_catalog().unwrap();
+            catalog.as_mut().unwrap().hnsw_indexes[0].state = HnswIndexState::Current;
+        }
+        runtime
+            .create_vector_record(
+                vector_type,
+                [4; 32],
+                DenseVector::from_f32(&[1.0, 1.0]).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            runtime
+                .search_vectors_with_hnsw_fallback(vector_type, &query, 2)
+                .unwrap()
+                .fallback,
+            Some(HnswFallbackReason::StaleSource)
+        );
+        let rebuilt = runtime.build_hnsw_index(segment_id, parameters).unwrap();
+        assert_eq!(rebuilt.index_id, first_build.index_id);
+        assert_eq!(rebuilt.build_generation, 2);
+        assert_eq!(rebuilt.node_count, 4);
+
+        let page = runtime.pool.pin(rebuilt.root).unwrap();
+        let mut payload = {
+            let read = page.read().unwrap();
+            read.payload().unwrap().to_vec()
+        };
+        let last = payload.len() - 1;
+        payload[last] ^= 0xff;
+        page.write().unwrap().replace_payload(&payload).unwrap();
+        let corrupt = runtime
+            .search_vectors_with_hnsw_fallback(vector_type, &query, 2)
+            .unwrap();
+        assert_eq!(corrupt.fallback, Some(HnswFallbackReason::Corrupt));
+        assert_eq!(corrupt.exact.as_ref().unwrap().records_scanned, 4);
+        let integrity = runtime.deep_integrity_check().unwrap();
+        assert_eq!(integrity.hnsw_indexes_checked, 0);
+        assert_eq!(integrity.corrupt_hnsw_indexes, 1);
+        let dropped = runtime.drop_hnsw_index(segment_id).unwrap();
+        assert_eq!(dropped.index_id, rebuilt.index_id);
+        assert_eq!(dropped.previous_root, rebuilt.root);
+        assert!(dropped.pages_unowned > 0);
+        let after_drop = runtime
+            .search_vectors_with_hnsw_fallback(vector_type, &query, 2)
+            .unwrap();
+        assert_eq!(after_drop.fallback, Some(HnswFallbackReason::Missing));
+        assert_eq!(after_drop.exact.as_ref().unwrap().records_scanned, 4);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // One end-to-end durable full-text lifecycle fixture.
+    fn full_text_reopens_falls_back_rebuilds_and_quarantines_corruption() {
+        use coheryn_fulltext::{Bm25Parameters, SearchMode};
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("full-text.coh");
+        let runtime = TransactionalRuntime::create(&path).unwrap();
+        let table = runtime
+            .create_table(
+                "documents",
+                vec![ColumnDefinition {
+                    name: "body".into(),
+                    logical_type: LogicalType::Text,
+                    nullable: false,
+                }],
+            )
+            .unwrap();
+        let writer = runtime
+            .transactions()
+            .begin(IsolationLevel::Snapshot)
+            .unwrap();
+        let mut row_ids = Vec::new();
+        for body in ["rust storage engine", "secure search", "rust search"] {
+            row_ids.push(
+                table
+                    .insert(
+                        writer,
+                        RowMetadata::default(),
+                        &[StoredValue::Text(body.into())],
+                    )
+                    .unwrap(),
+            );
+        }
+        runtime.transactions().commit(writer).unwrap();
+        let field_id =
+            FieldId::new(runtime.list_tables().unwrap()[0].columns[0].column_id.get()).unwrap();
+        let authorized = CandidateSet::new(
+            row_ids
+                .iter()
+                .map(|row_id| Candidate::new(*row_id, CandidateEvidence::BTREE))
+                .collect(),
+        )
+        .unwrap()
+        .authorize(31, |_| true)
+        .unwrap();
+        let query = FullTextQuery {
+            field_id,
+            text: "rust".into(),
+            mode: SearchMode::Token,
+            k: 10,
+            bm25: Bm25Parameters::default(),
+        };
+        drop(table);
+
+        let missing_reader = runtime
+            .transactions()
+            .begin(IsolationLevel::Snapshot)
+            .unwrap();
+        let missing_snapshot = missing_reader.snapshot;
+        runtime.transactions().abort(missing_reader).unwrap();
+        assert_eq!(
+            runtime
+                .search_full_text("documents", "body", missing_snapshot, &query, &authorized,)
+                .unwrap()
+                .fallback,
+            Some(FullTextFallbackReason::Missing)
+        );
+
+        let first = runtime.build_full_text_index("documents", "body").unwrap();
+        assert_eq!(first.build_generation, 1);
+        assert_eq!(first.document_count, 3);
+        assert!(first.page_count > 0);
+        assert!(matches!(
+            runtime.open_table("documents"),
+            Err(RuntimeError::TableRequiresGovernedAccess(_))
+        ));
+        let reader = runtime
+            .transactions()
+            .begin(IsolationLevel::Snapshot)
+            .unwrap();
+        let current_snapshot = reader.snapshot;
+        runtime.transactions().abort(reader).unwrap();
+        let current = runtime
+            .search_full_text("documents", "body", current_snapshot, &query, &authorized)
+            .unwrap();
+        assert_eq!(current.fallback, None);
+        assert_eq!(
+            current
+                .search
+                .top_k
+                .iter()
+                .map(|entry| entry.identity)
+                .collect::<Vec<_>>(),
+            vec![row_ids[2], row_ids[0]]
+        );
+        drop(runtime);
+
+        let runtime = TransactionalRuntime::open(&path).unwrap();
+        let reader = runtime
+            .transactions()
+            .begin(IsolationLevel::Snapshot)
+            .unwrap();
+        let reopened_snapshot = reader.snapshot;
+        runtime.transactions().abort(reader).unwrap();
+        assert_eq!(
+            runtime
+                .search_full_text("documents", "body", reopened_snapshot, &query, &authorized,)
+                .unwrap()
+                .fallback,
+            None
+        );
+
+        execute_write(
+            &runtime,
+            "INSERT INTO documents (body) VALUES ('new rust document')",
+        )
+        .unwrap();
+        let reader = runtime
+            .transactions()
+            .begin(IsolationLevel::Snapshot)
+            .unwrap();
+        let stale_snapshot = reader.snapshot;
+        runtime.transactions().abort(reader).unwrap();
+        let stale = runtime
+            .search_full_text("documents", "body", stale_snapshot, &query, &authorized)
+            .unwrap();
+        assert_eq!(stale.fallback, Some(FullTextFallbackReason::StaleSource));
+        assert_eq!(stale.search.authorized_documents, 3);
+
+        let rebuilt = runtime.build_full_text_index("documents", "body").unwrap();
+        assert_eq!(rebuilt.index_id, first.index_id);
+        assert_eq!(rebuilt.build_generation, 2);
+        assert_eq!(rebuilt.document_count, 4);
+        let reader = runtime
+            .transactions()
+            .begin(IsolationLevel::Snapshot)
+            .unwrap();
+        let rebuilt_snapshot = reader.snapshot;
+        runtime.transactions().abort(reader).unwrap();
+        assert_eq!(
+            runtime
+                .search_full_text("documents", "body", rebuilt_snapshot, &query, &authorized,)
+                .unwrap()
+                .fallback,
+            None
+        );
+
+        let page = runtime.pool.pin(rebuilt.root).unwrap();
+        let mut payload = {
+            let read = page.read().unwrap();
+            read.payload().unwrap().to_vec()
+        };
+        payload[80] ^= 0xff;
+        page.write().unwrap().replace_payload(&payload).unwrap();
+        let corrupt = runtime
+            .search_full_text("documents", "body", rebuilt_snapshot, &query, &authorized)
+            .unwrap();
+        assert_eq!(corrupt.fallback, Some(FullTextFallbackReason::Corrupt));
+        assert_eq!(corrupt.search.authorized_documents, 3);
+        let integrity = runtime.deep_integrity_check().unwrap();
+        assert_eq!(integrity.full_text_indexes_checked, 0);
+        assert_eq!(integrity.corrupt_full_text_indexes, 1);
+
+        let dropped = runtime.drop_full_text_index("documents", "body").unwrap();
+        assert_eq!(dropped.index_id, rebuilt.index_id);
+        assert_eq!(dropped.previous_root, rebuilt.root);
+        assert!(dropped.pages_unowned > 0);
+        assert_eq!(
+            runtime
+                .search_full_text("documents", "body", rebuilt_snapshot, &query, &authorized,)
+                .unwrap()
+                .fallback,
+            Some(FullTextFallbackReason::Missing)
+        );
+        runtime.drop_table("documents").unwrap();
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // One authorization-to-two-producer fusion fixture.
+    fn hybrid_search_fuses_authorized_text_and_vectors_with_visible_fallback() {
+        use coheryn_candidate::HYBRID_RRF_SCORE_CHANNEL;
+        use coheryn_fulltext::{Bm25Parameters, SearchMode};
+
+        let directory = tempfile::tempdir().unwrap();
+        let runtime = TransactionalRuntime::create(directory.path().join("hybrid.coh")).unwrap();
+        let vector_type = VectorType::new(
+            coheryn_vector::VectorElementType::F32,
+            2,
+            coheryn_vector::DistanceMetric::SquaredEuclidean,
+            coheryn_vector::NormalizationPolicy::Unrestricted,
+            coheryn_vector::VectorSpaceId::new([12; 32]).unwrap(),
+        )
+        .unwrap();
+        let references = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [5.0, 5.0]]
+            .into_iter()
+            .enumerate()
+            .map(|(ordinal, values)| {
+                let mut source = [0_u8; 32];
+                source[0] = u8::try_from(ordinal + 1).unwrap();
+                runtime
+                    .create_vector_record(
+                        vector_type,
+                        source,
+                        DenseVector::from_f32(&values).unwrap(),
+                    )
+                    .unwrap()
+                    .reference
+            })
+            .collect::<Vec<_>>();
+        let table = runtime
+            .create_table(
+                "hybrid_documents",
+                vec![
+                    ColumnDefinition {
+                        name: "body".into(),
+                        logical_type: LogicalType::Text,
+                        nullable: false,
+                    },
+                    ColumnDefinition {
+                        name: "embedding".into(),
+                        logical_type: LogicalType::Vector(vector_type),
+                        nullable: false,
+                    },
+                ],
+            )
+            .unwrap();
+        let unrelated = runtime
+            .create_table(
+                "unrelated_events",
+                vec![ColumnDefinition {
+                    name: "id".into(),
+                    logical_type: LogicalType::Int64,
+                    nullable: false,
+                }],
+            )
+            .unwrap();
+        drop(unrelated);
+        let writer = runtime
+            .transactions()
+            .begin(IsolationLevel::Snapshot)
+            .unwrap();
+        let mut row_ids = Vec::new();
+        for (body, reference) in [
+            ("alpha network", references[0]),
+            ("alpha payment network", references[1]),
+            ("unrelated", references[2]),
+            ("alpha", references[3]),
+        ] {
+            row_ids.push(
+                table
+                    .insert(
+                        writer,
+                        RowMetadata::default(),
+                        &[
+                            StoredValue::Text(body.into()),
+                            StoredValue::Vector(reference),
+                        ],
+                    )
+                    .unwrap(),
+            );
+        }
+        runtime.transactions().commit(writer).unwrap();
+        drop(table);
+        runtime
+            .build_hnsw_index(
+                references[0].segment_id(),
+                HnswParameters::new(8, 32).unwrap(),
+            )
+            .unwrap();
+        runtime
+            .build_full_text_index("hybrid_documents", "body")
+            .unwrap();
+        let field_id = FieldId::new(
+            runtime
+                .list_tables()
+                .unwrap()
+                .iter()
+                .find(|table| table.name == "hybrid_documents")
+                .unwrap()
+                .columns[0]
+                .column_id
+                .get(),
+        )
+        .unwrap();
+        let text_query = FullTextQuery {
+            field_id,
+            text: "alpha".into(),
+            mode: SearchMode::Token,
+            k: 1,
+            bm25: Bm25Parameters::default(),
+        };
+        let vector_query = DenseVector::from_f32(&[0.1, 0.1]).unwrap();
+        let options = HybridSearchOptions {
+            k: 3,
+            candidate_depth: 4,
+            ef_search: 64,
+            text_weight: 0.4,
+            vector_weight: 0.6,
+            rank_constant: 60.0,
+        };
+        let source = CandidateSet::new(
+            row_ids
+                .iter()
+                .map(|row_id| Candidate::new(*row_id, CandidateEvidence::BTREE))
+                .collect(),
+        )
+        .unwrap();
+        let all = source.authorize(41, |_| true).unwrap();
+        let reader = runtime
+            .transactions()
+            .begin(IsolationLevel::Snapshot)
+            .unwrap();
+        let current_snapshot = reader.snapshot;
+        runtime.transactions().abort(reader).unwrap();
+        let accelerated = runtime
+            .search_hybrid(
+                "hybrid_documents",
+                "body",
+                "embedding",
+                current_snapshot,
+                &text_query,
+                vector_type,
+                &vector_query,
+                &all,
+                options,
+            )
+            .unwrap();
+        assert_eq!(accelerated.authorization.policy_generation, 41);
+        assert_eq!(accelerated.full_text.as_ref().unwrap().fallback, None);
+        assert_eq!(accelerated.vector.as_ref().unwrap().fallback, None);
+        assert_eq!(accelerated.fusion.sources.len(), 2);
+        assert!(accelerated
+            .fusion
+            .top_k
+            .iter()
+            .all(|candidate| candidate.score(HYBRID_RRF_SCORE_CHANNEL).is_some()));
+        assert!(accelerated
+            .fusion
+            .candidates
+            .get(row_ids[0])
+            .unwrap()
+            .evidence
+            .contains(
+                CandidateEvidence::FULL_TEXT
+                    .union(CandidateEvidence::HNSW)
+                    .union(CandidateEvidence::SECURITY_POLICY)
+            ));
+
+        let subset = source
+            .authorize(42, |candidate| candidate.identity != row_ids[3])
+            .unwrap();
+        let filtered = runtime
+            .search_hybrid(
+                "hybrid_documents",
+                "body",
+                "embedding",
+                current_snapshot,
+                &text_query,
+                vector_type,
+                &vector_query,
+                &subset,
+                options,
+            )
+            .unwrap();
+        assert_eq!(filtered.authorization.candidates_authorized, 3);
+        assert_eq!(
+            filtered.vector.as_ref().unwrap().fallback,
+            Some(HnswFallbackReason::FilteredScope)
+        );
+        assert_eq!(
+            filtered
+                .vector
+                .as_ref()
+                .unwrap()
+                .exact
+                .as_ref()
+                .unwrap()
+                .records_scanned,
+            3
+        );
+        assert_eq!(
+            filtered
+                .full_text
+                .as_ref()
+                .unwrap()
+                .search
+                .authorized_documents,
+            3
+        );
+        assert!(!filtered
+            .fusion
+            .candidates
+            .entries()
+            .iter()
+            .any(|candidate| { candidate.identity == row_ids[3] }));
+
+        execute_write(&runtime, "INSERT INTO unrelated_events (id) VALUES (1)").unwrap();
+        let reader = runtime
+            .transactions()
+            .begin(IsolationLevel::Snapshot)
+            .unwrap();
+        let later_snapshot = reader.snapshot;
+        runtime.transactions().abort(reader).unwrap();
+        let stale = runtime
+            .search_hybrid(
+                "hybrid_documents",
+                "body",
+                "embedding",
+                later_snapshot,
+                &text_query,
+                vector_type,
+                &vector_query,
+                &subset,
+                options,
+            )
+            .unwrap();
+        assert_eq!(
+            stale.full_text.as_ref().unwrap().fallback,
+            Some(FullTextFallbackReason::StaleSource)
+        );
+        assert!(stale.vector.is_some());
+
+        let vector_only = runtime
+            .search_hybrid(
+                "hybrid_documents",
+                "missing_text_column_is_not_read",
+                "embedding",
+                later_snapshot,
+                &text_query,
+                vector_type,
+                &vector_query,
+                &subset,
+                HybridSearchOptions {
+                    text_weight: 0.0,
+                    vector_weight: 1.0,
+                    ..options
+                },
+            )
+            .unwrap();
+        assert!(vector_only.full_text.is_none());
+        assert_eq!(vector_only.fusion.sources.len(), 1);
+
+        let sql_plan = runtime
+            .prepare_authorized(
+                "SELECT body FROM hybrid_documents SEARCH HYBRID (\
+                 TEXT_COLUMN = body, VECTOR_COLUMN = embedding, TEXT_QUERY = 'alpha', \
+                 VECTOR_QUERY = (0.1, 0.1), TEXT_WEIGHT = 0.4, VECTOR_WEIGHT = 0.6, \
+                 CANDIDATE_DEPTH = 4, EF_SEARCH = 64, RANK_CONSTANT = 60) \
+                 WHERE body <> 'unrelated' LIMIT 3",
+                "hybrid_documents",
+                &subset,
+            )
+            .unwrap();
+        let sql_result = runtime
+            .execute(
+                &sql_plan,
+                later_snapshot,
+                &Parameters::default(),
+                &CancellationToken::default(),
+            )
+            .unwrap();
+        assert_eq!(sql_result.rows.len(), 2);
+        assert!(sql_result
+            .rows
+            .iter()
+            .all(|row| { row.values.as_slice() != [ScalarValue::Text("alpha".into())] }));
+        let physical = physicalize(&sql_plan);
+        assert_eq!(physical.execution_mode, ExecutionMode::Batch);
+        let sql_parameters = Parameters::default();
+        let sql_cancellation = CancellationToken::default();
+        let PhysicalQueryResult::Batch(batch) = runtime
+            .execute_physical(
+                &physical,
+                later_snapshot,
+                &sql_parameters,
+                &sql_cancellation,
+                ExecutionBudget::default(),
+            )
+            .unwrap()
+        else {
+            panic!("hybrid physical plan must use governed batches");
+        };
+        assert_eq!(
+            collect_batch_rows(batch, &sql_cancellation),
+            sql_result.rows
+        );
+
+        let table_descriptor = runtime
+            .list_tables()
+            .unwrap()
+            .into_iter()
+            .find(|table| table.name == "hybrid_documents")
+            .unwrap();
+        let statistics = KnownRuntimeStatistics(vec![TableStatistics {
+            table_id: table_descriptor.object_id,
+            schema_version: table_descriptor.schema_version,
+            row_count: CardinalityEstimate::Known(4),
+            average_row_bytes: Some(64),
+            columns: Vec::new(),
+        }]);
+        let semantic_sql = "SELECT body FROM hybrid_documents SEARCH HYBRID (\
+                            TEXT_COLUMN = body, VECTOR_COLUMN = embedding, TEXT_QUERY = 'alpha', \
+                            VECTOR_QUERY = (0.1, 0.1), TEXT_WEIGHT = 0.4, VECTOR_WEIGHT = 0.6, \
+                            CANDIDATE_DEPTH = 4, EF_SEARCH = 64, RANK_CONSTANT = 60) LIMIT 3";
+        let semantic_logical = runtime
+            .prepare_authorized(semantic_sql, "hybrid_documents", &subset)
+            .unwrap();
+        let semantic_expected = runtime
+            .execute(
+                &semantic_logical,
+                later_snapshot,
+                &sql_parameters,
+                &sql_cancellation,
+            )
+            .unwrap();
+        let semantic_physical = runtime
+            .prepare_physical_authorized_with_statistics(
+                semantic_sql,
+                "hybrid_documents",
+                &subset,
+                &statistics,
+            )
+            .unwrap();
+        let PhysicalOperator::Project { input, .. } = &semantic_physical.root else {
+            panic!("hybrid plan must retain projection");
+        };
+        let PhysicalOperator::HybridSearch {
+            strategy, evidence, ..
+        } = input.as_ref()
+        else {
+            panic!("projection must consume hybrid retrieval");
+        };
+        assert_eq!(*strategy, HybridCandidateStrategy::SemanticFirst);
+        assert_eq!(evidence.authorization.unwrap().candidate_count, 3);
+        assert_eq!(evidence.table_rows, CardinalityEstimate::Known(4));
+        assert!(!evidence.structured_filter);
+        assert!(render_physical_plan(&semantic_physical).iter().any(|row| {
+            row.detail.contains("strategy=SemanticFirst")
+                && row.detail.contains("authorization=certified")
+                && row.detail.contains("table_rows=4 structured_filter=false")
+        }));
+        let mut semantic_direct = semantic_physical.clone();
+        semantic_direct.execution_mode = ExecutionMode::Direct;
+        let PhysicalQueryResult::Direct(direct) = runtime
+            .execute_physical(
+                &semantic_direct,
+                later_snapshot,
+                &sql_parameters,
+                &sql_cancellation,
+                ExecutionBudget::default(),
+            )
+            .unwrap()
+        else {
+            panic!("forced semantic-first plan must use direct execution");
+        };
+        assert_eq!(direct.rows, semantic_expected.rows);
+        let PhysicalQueryResult::Batch(batch) = runtime
+            .execute_physical(
+                &semantic_physical,
+                later_snapshot,
+                &sql_parameters,
+                &sql_cancellation,
+                ExecutionBudget::default(),
+            )
+            .unwrap()
+        else {
+            panic!("semantic-first hybrid plan must use governed batches");
+        };
+        assert_eq!(
+            collect_batch_rows(batch, &sql_cancellation),
+            semantic_expected.rows
+        );
+
+        let structured_physical = runtime
+            .prepare_physical_authorized_with_statistics(
+                "SELECT body FROM hybrid_documents SEARCH HYBRID (\
+                 TEXT_COLUMN = body, VECTOR_COLUMN = embedding, TEXT_QUERY = 'alpha', \
+                 VECTOR_QUERY = (0.1, 0.1), TEXT_WEIGHT = 0.4, VECTOR_WEIGHT = 0.6, \
+                 CANDIDATE_DEPTH = 4, EF_SEARCH = 64, RANK_CONSTANT = 60) \
+                 WHERE body <> 'unrelated' LIMIT 3",
+                "hybrid_documents",
+                &subset,
+                &statistics,
+            )
+            .unwrap();
+        let PhysicalOperator::Project { input, .. } = &structured_physical.root else {
+            panic!("hybrid plan must retain projection");
+        };
+        let PhysicalOperator::HybridSearch { strategy, .. } = input.as_ref() else {
+            panic!("projection must consume hybrid retrieval");
+        };
+        assert_eq!(*strategy, HybridCandidateStrategy::StructuredFirst);
+    }
+
+    #[test]
+    fn authorized_candidate_scope_executes_identically_across_sql_families() {
+        let directory = tempfile::tempdir().unwrap();
+        let runtime =
+            TransactionalRuntime::create(directory.path().join("candidate-sql.coh")).unwrap();
+        let table = runtime
+            .create_table(
+                "secured_rows",
+                vec![ColumnDefinition {
+                    name: "value".into(),
+                    logical_type: LogicalType::Int64,
+                    nullable: false,
+                }],
+            )
+            .unwrap();
+        let writer = runtime
+            .transactions()
+            .begin(IsolationLevel::Snapshot)
+            .unwrap();
+        let mut row_ids = Vec::new();
+        for value in [10, 20, 30, 40] {
+            row_ids.push(
+                table
+                    .insert(writer, RowMetadata::default(), &[StoredValue::Int64(value)])
+                    .unwrap(),
+            );
+        }
+        runtime.transactions().commit(writer).unwrap();
+
+        let structured = CandidateSet::new(
+            row_ids
+                .iter()
+                .map(|row_id| Candidate::new(*row_id, CandidateEvidence::BTREE))
+                .collect(),
+        )
+        .unwrap();
+        let authorized = structured
+            .authorize(21, |candidate| {
+                candidate.identity == row_ids[1] || candidate.identity == row_ids[3]
+            })
+            .unwrap();
+        let plan = runtime
+            .prepare_authorized(
+                "SELECT value FROM secured_rows",
+                "secured_rows",
+                &authorized,
+            )
+            .unwrap();
+
+        let reader = runtime
+            .transactions()
+            .begin(IsolationLevel::Snapshot)
+            .unwrap();
+        let cancellation = CancellationToken::default();
+        let parameters = Parameters::default();
+        let direct = runtime
+            .execute(&plan, reader.snapshot, &parameters, &cancellation)
+            .unwrap();
+        let batch = runtime
+            .execute_batch(
+                &plan,
+                reader.snapshot,
+                &parameters,
+                &cancellation,
+                ExecutionBudget {
+                    max_memory_bytes: 4096,
+                    target_batch_bytes: 64,
+                    max_batch_rows: 1,
+                },
+            )
+            .unwrap();
+        assert_eq!(collect_batch_rows(batch, &cancellation), direct.rows);
+        assert_eq!(
+            direct.rows,
+            vec![
+                ResultRow {
+                    values: vec![ScalarValue::Int64(20)]
+                },
+                ResultRow {
+                    values: vec![ScalarValue::Int64(40)]
+                }
+            ]
+        );
+        runtime.transactions().abort(reader).unwrap();
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // One authorization-to-retrieval ordering fixture.
+    fn authorized_candidate_scope_filters_before_vector_scoring() {
+        let directory = tempfile::tempdir().unwrap();
+        let runtime =
+            TransactionalRuntime::create(directory.path().join("candidates.coh")).unwrap();
+        let vector_type = VectorType::new(
+            coheryn_vector::VectorElementType::F32,
+            2,
+            coheryn_vector::DistanceMetric::SquaredEuclidean,
+            coheryn_vector::NormalizationPolicy::Unrestricted,
+            coheryn_vector::VectorSpaceId::new([10; 32]).unwrap(),
+        )
+        .unwrap();
+        let mut references = Vec::new();
+        for (source, values) in [
+            ([1; 32], [0.0, 0.0]),
+            ([2; 32], [1.0, 0.0]),
+            ([3; 32], [0.0, 1.0]),
+            ([4; 32], [1.0, 1.0]),
+        ] {
+            references.push(
+                runtime
+                    .create_vector_record(
+                        vector_type,
+                        source,
+                        DenseVector::from_f32(&values).unwrap(),
+                    )
+                    .unwrap()
+                    .reference,
+            );
+        }
+        let table = runtime
+            .create_table(
+                "secured_embeddings",
+                vec![ColumnDefinition {
+                    name: "embedding".into(),
+                    logical_type: LogicalType::Vector(vector_type),
+                    nullable: false,
+                }],
+            )
+            .unwrap();
+        let writer = runtime
+            .transactions()
+            .begin(IsolationLevel::Snapshot)
+            .unwrap();
+        let mut row_ids = Vec::new();
+        for reference in &references {
+            row_ids.push(
+                table
+                    .insert(
+                        writer,
+                        RowMetadata::default(),
+                        &[StoredValue::Vector(*reference)],
+                    )
+                    .unwrap(),
+            );
+        }
+        runtime.transactions().commit(writer).unwrap();
+        runtime
+            .build_hnsw_index(
+                references[0].segment_id(),
+                HnswParameters::new(8, 32).unwrap(),
+            )
+            .unwrap();
+
+        let structured = CandidateSet::new(
+            row_ids
+                .iter()
+                .map(|row_id| Candidate::new(*row_id, CandidateEvidence::BTREE))
+                .collect(),
+        )
+        .unwrap();
+        let reader = runtime
+            .transactions()
+            .begin(IsolationLevel::Snapshot)
+            .unwrap();
+        let subset_rows = structured
+            .authorize(11, |entry| {
+                entry.identity == row_ids[0] || entry.identity == row_ids[2]
+            })
+            .unwrap();
+        let subset = runtime
+            .resolve_authorized_vector_candidates(
+                "secured_embeddings",
+                "embedding",
+                reader.snapshot,
+                &subset_rows,
+            )
+            .unwrap();
+        assert_eq!(
+            subset.identities().collect::<Vec<_>>(),
+            vec![references[0], references[2]]
+        );
+        let query = DenseVector::from_f32(&[0.1, 0.1]).unwrap();
+        let filtered = runtime
+            .search_authorized_vectors(vector_type, &query, 2, 64, &subset)
+            .unwrap();
+        assert_eq!(filtered.fallback, Some(HnswFallbackReason::FilteredScope));
+        assert!(filtered.hnsw.is_empty());
+        assert_eq!(filtered.exact.as_ref().unwrap().records_scanned, 2);
+        assert_eq!(filtered.authorization.unwrap().policy_generation, 11);
+        assert!(filtered.matches.iter().all(|scored| subset
+            .identities()
+            .any(|reference| reference == scored.reference)));
+        assert!(filtered
+            .candidates
+            .entries()
+            .iter()
+            .all(|candidate| candidate.evidence.contains(
+                CandidateEvidence::BTREE
+                    .union(CandidateEvidence::SECURITY_POLICY)
+                    .union(CandidateEvidence::EXACT_VECTOR)
+            ) && candidate.score(VECTOR_DISTANCE_CHANNEL).is_some()));
+
+        let all_rows = structured.authorize(12, |_| true).unwrap();
+        let all_vectors = runtime
+            .resolve_authorized_vector_candidates(
+                "secured_embeddings",
+                "embedding",
+                reader.snapshot,
+                &all_rows,
+            )
+            .unwrap();
+        let accelerated = runtime
+            .search_authorized_vectors(vector_type, &query, 2, 64, &all_vectors)
+            .unwrap();
+        assert_eq!(accelerated.fallback, None);
+        assert_eq!(accelerated.hnsw.len(), 1);
+        assert!(accelerated.exact.is_none());
+        assert_eq!(accelerated.authorization.unwrap().policy_generation, 12);
         runtime.transactions().abort(reader).unwrap();
     }
 

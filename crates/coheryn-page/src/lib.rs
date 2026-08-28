@@ -33,6 +33,12 @@ pub enum PageType {
     Overflow = 6,
     /// Free-space metadata.
     FreeSpace = 7,
+    /// Authoritative aligned vector-record segment data.
+    VectorSegment = 8,
+    /// Rebuildable HNSW graph-chain data.
+    HnswGraph = 9,
+    /// Rebuildable immutable full-text index-chain data.
+    FullTextIndex = 10,
 }
 
 impl TryFrom<u16> for PageType {
@@ -47,6 +53,9 @@ impl TryFrom<u16> for PageType {
             5 => Ok(Self::BTreeLeaf),
             6 => Ok(Self::Overflow),
             7 => Ok(Self::FreeSpace),
+            8 => Ok(Self::VectorSegment),
+            9 => Ok(Self::HnswGraph),
+            10 => Ok(Self::FullTextIndex),
             other => Err(PageError::UnknownPageType(other)),
         }
     }

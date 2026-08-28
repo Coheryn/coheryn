@@ -12,6 +12,7 @@ coheryn-buffer = { path = "../coheryn-buffer" }
 coheryn-page = { path = "../coheryn-page" }
 coheryn-storage = { path = "../coheryn-storage" }
 coheryn-types = { path = "../coheryn-types" }
+coheryn-vector = { path = "../coheryn-vector" }
 
 [dev-dependencies]
 tempfile.workspace = true

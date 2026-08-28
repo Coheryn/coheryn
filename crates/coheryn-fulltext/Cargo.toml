@@ -1,0 +1,22 @@
+[package]
+name = "coheryn-fulltext"
+description = "Deterministic native full-text indexing and BM25 retrieval for Coheryn"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+crc32c.workspace = true
+coheryn-buffer = { path = "../coheryn-buffer" }
+coheryn-candidate = { path = "../coheryn-candidate" }
+coheryn-page = { path = "../coheryn-page" }
+coheryn-storage = { path = "../coheryn-storage" }
+coheryn-types = { path = "../coheryn-types" }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

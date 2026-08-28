@@ -8,7 +8,10 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+coheryn-candidate = { path = "../coheryn-candidate" }
 coheryn-catalog = { path = "../coheryn-catalog" }
+coheryn-types = { path = "../coheryn-types" }
+coheryn-vector = { path = "../coheryn-vector" }
 
 [dev-dependencies]
 coheryn-page = { path = "../coheryn-page" }

@@ -286,6 +286,37 @@ and treat the operator as blocking, so scan joins select batch execution. Cross,
 `USING`, `NATURAL`, lateral, right semi/anti, and merge joins remain deferred
 and unsupported rather than being accepted with altered semantics.
 
+### Governed hybrid retrieval
+
+RFC-0022 extends the owned AST, binder, logical algebra, and physical tree with
+canonical `SEARCH HYBRID` syntax. The initial SQL form is deliberately bounded:
+it operates on one unjoined table, requires a positive literal `LIMIT`, accepts
+an explicit dimension-checked F32 vector literal, and validates candidate depth,
+HNSW effort, weights, and RRF constant during binding. Model-derived embeddings
+remain outside SQL until their lifecycle and provenance are governed by M5.
+
+The logical hybrid operator sits above an optional structured filter and below
+projection. It does not authorize rows. A caller must use the runtime's
+authorized preparation boundary to place an `AuthorizedCandidateSet<RowId>`
+directly above the unique matching table scan. Structured predicates may narrow
+that certified scope, but no optimizer or executor may widen it or infer
+authorization. Semantic execution without the scope fails closed.
+
+The physical weighted-RRF operator is blocking and therefore selects governed
+batch execution. Its cost includes both bounded producer windows, and
+deterministic `EXPLAIN` exposes stable source identities, limits, weights, RRF
+constant, method, and the authorization requirement. Direct and batch paths
+delegate to the same governed runtime retrieval contract and must return
+identical ordered rows at one snapshot.
+
+Filter-aware planning may select semantic-first only for a predicate-free,
+scan-adjacent certified scope and only from validated schema-scoped statistics.
+Every structured predicate is an absolute reordering barrier: it executes
+before semantic statistics, scoring, traversal, and fusion. Unknown evidence
+selects structured-first. The selected strategy and its authorization,
+candidate-count, policy-generation, table-cardinality, and predicate evidence
+are part of the authoritative physical plan and deterministic `EXPLAIN` output.
+
 ### Single-column index joins
 
 The first index-join slice probes a live RFC-0029 index on a bare right-hand

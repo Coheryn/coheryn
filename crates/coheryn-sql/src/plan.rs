@@ -1,10 +1,12 @@
 use crate::binder::{contains_aggregate, same_bound_expression};
 use crate::{
-    BoundAssignment, BoundColumnDefinition, BoundExpression, BoundExpressionKind, BoundOrderKey,
-    BoundSelect, BoundStatement, BoundStatementKind, BoundTargetColumn, BoundType,
-    SchemaDependency,
+    BoundAssignment, BoundColumnDefinition, BoundExpression, BoundExpressionKind,
+    BoundHybridSearch, BoundOrderKey, BoundSelect, BoundStatement, BoundStatementKind,
+    BoundTargetColumn, BoundType, SchemaDependency,
 };
+use coheryn_candidate::AuthorizedCandidateSet;
 use coheryn_catalog::{LogicalType, ObjectId, SystemCatalogSnapshot};
+use coheryn_types::RowId;
 
 /// Storage-independent typed logical plan.
 #[derive(Clone, Debug, PartialEq)]
@@ -59,6 +61,23 @@ pub enum LogicalOperator {
         input: Box<Self>,
         /// Bound Boolean predicate.
         predicate: BoundExpression,
+    },
+    /// Authorization-certified row-identity restriction.
+    ///
+    /// This operator must remain below identity-destroying projection, join,
+    /// aggregation, and set operators.
+    CandidateFilter {
+        /// Identity-preserving input relation.
+        input: Box<Self>,
+        /// Canonical candidates already accepted by one policy generation.
+        candidates: AuthorizedCandidateSet<RowId>,
+    },
+    /// Authorization-gated native text/vector retrieval and rank fusion.
+    HybridSearch {
+        /// Identity-preserving filtered table input.
+        input: Box<Self>,
+        /// Stable catalog identities and bounded query configuration.
+        request: BoundHybridSearch,
     },
     /// Inner join; only predicate TRUE emits a concatenated row.
     Join {
@@ -355,6 +374,12 @@ fn lower_select(select: &BoundSelect) -> (LogicalOperator, Vec<LogicalOutput>) {
             predicate: predicate.clone(),
         };
     }
+    if let Some(request) = &select.hybrid_search {
+        input = LogicalOperator::HybridSearch {
+            input: Box::new(input),
+            request: request.clone(),
+        };
+    }
     let aggregate_query = !select.group_by.is_empty()
         || select.having.is_some()
         || select
@@ -395,7 +420,7 @@ fn lower_select(select: &BoundSelect) -> (LogicalOperator, Vec<LogicalOutput>) {
             keys: select.order_by.clone(),
         };
     }
-    if select.limit.is_some() || select.offset.is_some() {
+    if select.hybrid_search.is_none() && (select.limit.is_some() || select.offset.is_some()) {
         input = LogicalOperator::Limit {
             input: Box::new(input),
             limit: select.limit.clone(),
@@ -620,6 +645,9 @@ mod tests {
             }],
             indexes: Vec::new(),
             statistics: Vec::new(),
+            vector_segments: Vec::new(),
+            hnsw_indexes: Vec::new(),
+            full_text_indexes: Vec::new(),
         }
     }
 

@@ -11,8 +11,11 @@ repository.workspace = true
 crc32c.workspace = true
 coheryn-buffer = { path = "../coheryn-buffer" }
 coheryn-btree = { path = "../coheryn-btree" }
+coheryn-candidate = { path = "../coheryn-candidate" }
 coheryn-catalog = { path = "../coheryn-catalog" }
+coheryn-fulltext = { path = "../coheryn-fulltext" }
 coheryn-heap = { path = "../coheryn-heap" }
+coheryn-hnsw = { path = "../coheryn-hnsw" }
 coheryn-maintenance = { path = "../coheryn-maintenance" }
 coheryn-mvcc = { path = "../coheryn-mvcc" }
 coheryn-page = { path = "../coheryn-page" }
@@ -20,6 +23,7 @@ coheryn-sql = { path = "../coheryn-sql" }
 coheryn-storage = { path = "../coheryn-storage" }
 coheryn-table = { path = "../coheryn-table" }
 coheryn-types = { path = "../coheryn-types" }
+coheryn-vector = { path = "../coheryn-vector" }
 coheryn-wal = { path = "../coheryn-wal" }
 
 [dev-dependencies]

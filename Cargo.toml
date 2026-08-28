@@ -4,8 +4,11 @@ members = [
     "crates/coheryn",
     "crates/coheryn-buffer",
     "crates/coheryn-btree",
+    "crates/coheryn-candidate",
     "crates/coheryn-catalog",
+    "crates/coheryn-fulltext",
     "crates/coheryn-heap",
+    "crates/coheryn-hnsw",
     "crates/coheryn-maintenance",
     "crates/coheryn-mvcc",
     "crates/coheryn-page",
@@ -13,6 +16,8 @@ members = [
     "crates/coheryn-storage",
     "crates/coheryn-table",
     "crates/coheryn-types",
+    "crates/coheryn-vector",
+    "crates/coheryn-vector-simd",
     "crates/coheryn-wal",
     "tools/coheryn-cli",
 ]
@@ -27,6 +32,7 @@ authors = ["Coheryn Contributors"]
 
 [workspace.dependencies]
 crc32c = "=0.6.8"
+coheryn-vector-simd = { path = "crates/coheryn-vector-simd" }
 fs2 = "=0.4.3"
 tempfile = "=3.12.0"
 uuid = { version = "=1.10.0", features = ["v4"] }

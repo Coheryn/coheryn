@@ -49,6 +49,7 @@ pub fn normalize(plan: &LogicalPlan) -> NormalizedPlan {
     }
 }
 
+#[allow(clippy::too_many_lines)] // Central exhaustive normalization prevents silent node omission.
 fn normalize_operator(
     operator: &LogicalOperator,
     report: &mut NormalizationReport,
@@ -69,6 +70,12 @@ fn normalize_operator(
                 .collect(),
         },
         LogicalOperator::Filter { input, predicate } => normalize_filter(input, predicate, report),
+        LogicalOperator::CandidateFilter { input, candidates } => {
+            normalize_candidate_filter(input, candidates, report)
+        }
+        LogicalOperator::HybridSearch { input, request } => {
+            normalize_hybrid(input, request, report)
+        }
         LogicalOperator::Join {
             kind,
             left,
@@ -149,6 +156,28 @@ fn normalize_operator(
             input,
             returning,
         } => normalize_delete(*table_id, input, returning, report),
+    }
+}
+
+fn normalize_candidate_filter(
+    input: &LogicalOperator,
+    candidates: &coheryn_candidate::AuthorizedCandidateSet<coheryn_types::RowId>,
+    report: &mut NormalizationReport,
+) -> LogicalOperator {
+    LogicalOperator::CandidateFilter {
+        input: Box::new(normalize_operator(input, report)),
+        candidates: candidates.clone(),
+    }
+}
+
+fn normalize_hybrid(
+    input: &LogicalOperator,
+    request: &crate::BoundHybridSearch,
+    report: &mut NormalizationReport,
+) -> LogicalOperator {
+    LogicalOperator::HybridSearch {
+        input: Box::new(normalize_operator(input, report)),
+        request: request.clone(),
     }
 }
 
@@ -494,7 +523,7 @@ fn scalar_literal(value: ScalarValue) -> Option<Literal> {
             Some(Literal::Number(authored))
         }
         ScalarValue::Text(value) => Some(Literal::String(value)),
-        ScalarValue::Blob(_) => None,
+        ScalarValue::Blob(_) | ScalarValue::Vector(_) => None,
     }
 }
 
@@ -773,6 +802,9 @@ mod tests {
             }],
             indexes: Vec::new(),
             statistics: Vec::new(),
+            vector_segments: Vec::new(),
+            hnsw_indexes: Vec::new(),
+            full_text_indexes: Vec::new(),
         }
     }
 
@@ -785,6 +817,9 @@ mod tests {
             tables: Vec::new(),
             indexes: Vec::new(),
             statistics: Vec::new(),
+            vector_segments: Vec::new(),
+            hnsw_indexes: Vec::new(),
+            full_text_indexes: Vec::new(),
         }
     }
 }
